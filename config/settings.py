@@ -205,6 +205,12 @@ CACHES = {
     }
 }
 
+# Explicit single-process development option; never bypass Redis in production.
+if os.getenv("DJANGO_LOCAL_CACHE", "false").lower() == "true":
+    if not DEBUG:
+        raise ImproperlyConfigured("DJANGO_LOCAL_CACHE is only allowed with DJANGO_DEBUG=true.")
+    CACHES = {"default": {"BACKEND": "django.core.cache.backends.locmem.LocMemCache"}}
+
 ZARINPAL_MERCHANT_ID = os.getenv(
     "ZARINPAL_MERCHANT_ID"
 )

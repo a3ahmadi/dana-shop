@@ -126,3 +126,5 @@ venv/Scripts/python.exe manage.py test --settings=config.test_settings --noinput
 تنظیمات تست از دیتابیس موقت و cache حافظه‌ای استفاده می‌کند؛ production به Redis مشترک نیاز دارد. تست‌ها شامل بستن درخواست بی‌اعتبار، جداسازی نشست/JWT، ورود OTP، جلوگیری از استفاده مجدد refresh، ابطال، توکن نامعتبر و مالکیت سفارش هستند.
 
 منابع طراحی: [احراز هویت DRF](https://www.django-rest-framework.org/api-guide/authentication/)، [دسترسی‌ها](https://www.django-rest-framework.org/api-guide/permissions/)، [محدودیت‌های throttling](https://www.django-rest-framework.org/api-guide/throttling/)، [تنظیمات Simple JWT](https://django-rest-framework-simplejwt.readthedocs.io/en/stable/settings.html).
+
+For local development without Redis, set DJANGO_DEBUG=true and DJANGO_LOCAL_CACHE=true in .env. This in-memory cache resets on restart and is not shared across processes. Production rejects this option.
