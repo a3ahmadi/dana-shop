@@ -59,8 +59,8 @@ class OTPLoginTests(TestCase):
         user = User.objects.get(phone_number=PHONE)
         self.assertFalse(user.has_usable_password())
         self.assertEqual(user.profile.first_name, "")
-        self.assertEqual(self.client.get(reverse("accounts:profile")).status_code, 200)
-        self.assertEqual(self.client.patch(reverse("accounts:profile"), data="{}", content_type="application/json").status_code, 403)
+        self.assertEqual(self.client.get(reverse("accounts:profile"), HTTP_X_CSRFTOKEN=self.client.cookies[settings.CSRF_COOKIE_NAME].value).status_code, 200)
+        self.assertEqual(self.client.patch(reverse("accounts:profile"), data="{}", content_type="application/json").status_code, 404)
         self.assertEqual(self.client.get(reverse("storefront:login")).status_code, 302)
         self.csrf = self.client.cookies[settings.CSRF_COOKIE_NAME].value
         self.assertEqual(self.post("accounts:verify-otp", {"phone_number": PHONE, "otp": CODE}).status_code, 400)
@@ -106,7 +106,7 @@ class OTPLoginTests(TestCase):
         anonymous = Client(enforce_csrf_checks=True)
         for name in ("accounts:request-otp", "accounts:verify-otp"):
             response = anonymous.post(reverse(name), data=json.dumps({"phone_number": PHONE, "otp": CODE}), content_type="application/json")
-            self.assertEqual(response.status_code, 403)
+            self.assertEqual(response.status_code, 404)
 
     def test_invalid_input_and_missing_code_do_not_login(self):
         self.assertEqual(self.post("accounts:request-otp", {"phone_number": "091\u0662\u0663\u0664\u0665\u0666\u06678x"}).status_code, 400)

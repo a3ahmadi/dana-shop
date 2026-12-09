@@ -6,7 +6,7 @@ from django.utils.decorators import method_decorator
 from django.views.decorators.cache import never_cache
 from django.views.decorators.csrf import csrf_protect
 from rest_framework import status
-from rest_framework.permissions import IsAuthenticated
+from rest_framework.permissions import IsAuthenticated, AllowAny
 from rest_framework.response import Response
 from rest_framework.views import APIView
 import time
@@ -23,9 +23,9 @@ def _client_ip(request):
     return request.META.get("REMOTE_ADDR", "unknown")
 
 
-@method_decorator([csrf_protect, never_cache], name="dispatch")
-class RequestOTPView(APIView):
+class RequestOTPBase(APIView):
     authentication_classes = []
+    permission_classes = [AllowAny]
 
     def post(self, request):
         serializer = RequestOTPSerializer(data=request.data)
@@ -61,9 +61,9 @@ class RequestOTPView(APIView):
             cache.delete(lock_key)
 
 
-@method_decorator([csrf_protect, never_cache], name="dispatch")
-class VerifyOTPView(APIView):
+class VerifyOTPBase(APIView):
     authentication_classes = []
+    permission_classes = [AllowAny]
 
     def post(self, request):
         serializer = VerifyOTPSerializer(data=request.data)
@@ -100,6 +100,9 @@ class VerifyOTPView(APIView):
             user, _ = User.objects.get_or_create(phone_number=phone_number, defaults={"password": make_password(None)})
             if not user.is_active or user.is_staff or user.is_superuser:
                 return Response({"message": "Account is inactive."}, status=403)
+            if getattr(request._request, "mobile_api", False):
+                from .services import generate_tokens_for_user
+                return Response(generate_tokens_for_user(user))
             login(request._request, user, backend="django.contrib.auth.backends.ModelBackend")
             return Response({"message": "Signed in.", "redirect_url": safe_next_url(request._request, request.data.get("next"))})
         finally:
@@ -117,3 +120,13 @@ class ProfileView(APIView):
         serializer.is_valid(raise_exception=True)
         serializer.save()
         return Response(serializer.data)
+
+
+@method_decorator([csrf_protect, never_cache], name="dispatch")
+class RequestOTPView(RequestOTPBase):
+    pass
+
+
+@method_decorator([csrf_protect, never_cache], name="dispatch")
+class VerifyOTPView(VerifyOTPBase):
+    pass

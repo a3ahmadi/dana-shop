@@ -1,4 +1,5 @@
 from rest_framework.views import APIView
+from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
 from rest_framework import status
 
@@ -13,6 +14,7 @@ from .serializers import (
 
 
 class CartView(APIView):
+    permission_classes = [AllowAny]
 
     def get(self, request):
 
@@ -35,6 +37,7 @@ class CartView(APIView):
 
 
 class CartAddItemView(APIView):
+    permission_classes = [AllowAny]
 
     def post(self, request):
 
@@ -89,6 +92,7 @@ class CartAddItemView(APIView):
 
 
 class CartUpdateItemView(APIView):
+    permission_classes = [AllowAny]
 
     def patch(self, request, product_id):
 
@@ -141,6 +145,7 @@ class CartUpdateItemView(APIView):
 
 
 class CartDeleteItemView(APIView):
+    permission_classes = [AllowAny]
 
     def delete(self, request, product_id):
 
@@ -172,6 +177,7 @@ class CartDeleteItemView(APIView):
 
 
 class CartClearView(APIView):
+    permission_classes = [AllowAny]
 
     def delete(self, request):
 

@@ -10,6 +10,8 @@ from orders.models import Order, OrderItem
 from products.models import Category, Color, Product
 
 
+from core.testing import BrowserTestCase as TestCase
+
 class ProductDetailPageTests(TestCase):
     def setUp(self):
         self.category = Category.objects.create(name="لوازم", slug="stationery")
@@ -64,9 +66,9 @@ class HomePageTests(TestCase):
         self.assertEqual(products.status_code, 200)
         search = self.client.get("/api/v1/products/", {"search": "دفتر"})
         self.assertEqual(search.status_code, 200)
-        self.assertEqual(search.json()[0]["name"], "دفتر خط‌دار")
+        self.assertEqual(search.json()["results"][0]["name"], "دفتر خط‌دار")
         self.assertEqual(categories.json()["results"][0]["name"], category.name)
-        item = products.json()[0]
+        item = products.json()["results"][0]
         for field in ("name", "slug", "category", "price", "final_price", "discount_percent", "stock", "main_image"):
             self.assertIn(field, item)
 

@@ -59,5 +59,9 @@ dist/
 # Local configuration
 local_settings.py
 
+# Local source archives and pre-patch copies (may contain old secrets)
+/dana-shop.zip
+/backend_patch/_backup_original/
+
 # Celery
 celerybeat-schedule

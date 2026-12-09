@@ -1,3 +1,20 @@
+// Browser credential for all shop API calls, including anonymous cart requests.
+(() => {
+    const originalFetch = window.fetch.bind(window);
+    window.fetch = (input, options = {}) => {
+        const url = new URL(input instanceof Request ? input.url : input, location.href);
+        if (url.origin === location.origin && url.pathname.startsWith("/api/v1/")) {
+            const headers = new Headers(input instanceof Request ? input.headers : undefined);
+            new Headers(options.headers || {}).forEach((value, key) => headers.set(key, value));
+            const cookie = document.cookie.split("; ").find(item => item.startsWith("csrftoken="));
+            const token = cookie ? decodeURIComponent(cookie.slice(10)) : document.querySelector('meta[name="csrf-token"]')?.content;
+            if (token) headers.set("X-CSRFToken", token);
+            options = {...options, headers, credentials: "same-origin"};
+        }
+        return originalFetch(input, options);
+    };
+})();
+
 const API_BASE_URL = "/api/v1";
 
 async function apiRequest(endpoint, options = {}) {

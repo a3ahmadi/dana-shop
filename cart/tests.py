@@ -6,6 +6,8 @@ from django.urls import reverse
 from products.models import Category, Color, Product
 
 
+from core.testing import BrowserTestCase as TestCase
+
 class CartPageTests(TestCase):
     def setUp(self):
         category = Category.objects.create(name="دفتر", slug="notebooks")

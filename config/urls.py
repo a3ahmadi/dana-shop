@@ -24,6 +24,8 @@ urlpatterns = [
     path('admin/', admin.site.urls),
     path('payment/fail/<int:order_id>/', PaymentStartFailureView.as_view(), name='payment-start-failed'),
 
+    path("api/mobile/v1/", include("core.mobile_urls")),
+
     # API
     path('api/v1/accounts/', include('accounts.urls')),
     path("api/v1/",include("products.urls")),

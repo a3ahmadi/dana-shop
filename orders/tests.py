@@ -5,6 +5,8 @@ from orders.models import Order, OrderItem
 from products.models import Category, Color, Product
 
 
+from core.testing import BrowserTestCase as TestCase
+
 class CustomerCancellationTests(TestCase):
     def setUp(self):
         self.user = User.objects.create_user("09123456789")

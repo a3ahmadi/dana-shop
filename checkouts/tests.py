@@ -11,6 +11,8 @@ from payment.models import Payment
 from products.models import Category, Color, Product
 
 
+from core.testing import BrowserTestCase as TestCase
+
 class CheckoutStageTests(TestCase):
     def setUp(self):
         self.user = User.objects.create_user(phone_number="09123456789")

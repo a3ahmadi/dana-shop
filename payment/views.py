@@ -9,7 +9,7 @@ from django.utils import timezone
 from django.utils.decorators import method_decorator
 from django.views.decorators.cache import never_cache
 from django.views import View
-from rest_framework.permissions import IsAuthenticated
+from rest_framework.permissions import IsAuthenticated, AllowAny
 from rest_framework.response import Response
 from rest_framework.views import APIView
 from django.db import transaction
@@ -152,6 +152,7 @@ class CreatePaymentAPIView(APIView):
 
 @method_decorator(never_cache, name="dispatch")
 class PaymentCallbackAPIView(APIView):
+    permission_classes = [AllowAny]
 
     def get(self, request):
 
