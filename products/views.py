@@ -1,23 +1,19 @@
-from django.db.models import Count
 from django.db import models
-from rest_framework.generics import (
-    ListAPIView,
-    RetrieveAPIView,
-)
-from rest_framework.permissions import AllowAny
-from core.pagination import CursorPaginations, LimitOffsetPaginations
-from .models import (
-    Category,
-    Product,
-)
-from .serializers import (
-    CategorySerializer,
-    ProductListSerializer,
-    ProductDetailSerializer,
-)
+from django.db.models import Count
 from django_filters.rest_framework import DjangoFilterBackend
 from rest_framework import filters, generics
+from rest_framework.generics import ListAPIView, RetrieveAPIView
+from rest_framework.permissions import AllowAny
+
+from core.pagination import LimitOffsetPaginations
 from .filters import ProductFilter
+from .models import Category, Color, Product
+from .serializers import (
+    CategorySerializer,
+    ColorSerializer,
+    ProductDetailSerializer,
+    ProductListSerializer,
+)
 
 
 class CategoryListAPIView(ListAPIView):
@@ -41,7 +37,6 @@ class CategoryListAPIView(ListAPIView):
 
 
 class CategoryDetailAPIView(RetrieveAPIView):
-
     serializer_class = CategorySerializer
     permission_classes = [AllowAny]
 
@@ -61,8 +56,17 @@ class CategoryDetailAPIView(RetrieveAPIView):
     )
 
 
+class ColorListAPIView(ListAPIView):
+    serializer_class = ColorSerializer
+    permission_classes = [AllowAny]
+    pagination_class = LimitOffsetPaginations
+    queryset = Color.objects.filter(is_active=True)
+
+
 class ProductListAPIView(generics.ListAPIView):
     serializer_class = ProductListSerializer
+    permission_classes = [AllowAny]
+    pagination_class = LimitOffsetPaginations
 
     filter_backends = [
         DjangoFilterBackend,
@@ -90,8 +94,11 @@ class ProductListAPIView(generics.ListAPIView):
     ]
 
     def get_queryset(self):
-        return Product.objects.filter(
-            is_active=True
+        return (
+            Product.objects
+            .filter(is_active=True)
+            .select_related("category")
+            .prefetch_related("colors")
         )
 
 
@@ -110,7 +117,6 @@ class ProductDetailAPIView(RetrieveAPIView):
         )
         .prefetch_related(
             "images",
+            "colors",
         )
     )
-
-

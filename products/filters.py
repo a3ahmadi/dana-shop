@@ -8,6 +8,10 @@ class ProductFilter(django_filters.FilterSet):
         field_name="category_id"
     )
 
+    color = django_filters.NumberFilter(
+        field_name="colors__id"
+    )
+
     min_price = django_filters.NumberFilter(
         field_name="price",
         lookup_expr="gte"
@@ -32,6 +36,7 @@ class ProductFilter(django_filters.FilterSet):
         model = Product
         fields = [
             "category",
+            "color",
             "min_price",
             "max_price",
             "in_stock",
