@@ -1,6 +1,7 @@
 import uuid
 from collections import defaultdict
 from django.db import transaction
+from django.contrib.auth import get_user_model
 from rest_framework import status
 from rest_framework.permissions import IsAuthenticated, IsAdminUser
 from rest_framework import generics
@@ -48,6 +49,9 @@ class CreateOrderAPIView(APIView):
         serializer.is_valid(
             raise_exception=True
         )
+
+        # Serialize first-order creation even when two carts have disjoint products.
+        get_user_model().objects.select_for_update().get(pk=request.user.pk)
 
         quantities = defaultdict(int)
         for item in items:

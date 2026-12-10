@@ -11,6 +11,7 @@ import sqlite3
 import subprocess
 import tarfile
 import tempfile
+import sys
 import time
 import unittest
 from unittest.mock import patch
@@ -34,6 +35,74 @@ database = module('database')
 
 
 class DeploymentTests(unittest.TestCase):
+    def test_backup_failure_leaves_code_untouched_and_maintenance_enabled(self):
+        instance = object.__new__(worker.Worker)
+        instance.cfg = {}
+        with tempfile.TemporaryDirectory() as root:
+            instance.state = Path(root)
+            instance.manifest = Path(root) / 'manifest.json'
+            instance.manifest.write_text(json.dumps({'sha': None, 'files': {}}))
+            instance.maintenance = Path(root) / 'maintenance'
+            with patch.object(instance, 'verify_ci'), patch.object(instance, 'verify_python'), \
+                    patch.object(instance, 'git', side_effect=[b'', b'a' * 40]), \
+                    patch.object(instance, 'files_at', return_value={}), patch.object(instance, 'verify_local'), \
+                    patch.object(instance, 'validate_candidate'), patch.object(instance, 'database'), \
+                    patch.object(instance, 'http'), patch.object(instance, 'restart'), \
+                    patch.object(worker.time, 'sleep'), patch.object(instance, 'backup', side_effect=RuntimeError('dump failed')), \
+                    patch.object(instance, 'install_code') as install:
+                with self.assertRaises(RuntimeError):
+                    instance.deploy({'sha': 'a' * 40})
+                install.assert_not_called()
+                self.assertTrue(instance.maintenance.exists())
+
+    def test_failed_candidate_check_never_enters_maintenance_or_installs_code(self):
+        instance = object.__new__(worker.Worker)
+        with tempfile.TemporaryDirectory() as root:
+            instance.manifest = Path(root) / 'manifest.json'
+            instance.manifest.write_text(json.dumps({'sha': None, 'files': {}}))
+            instance.maintenance = Path(root) / 'maintenance'
+            with patch.object(instance, 'verify_ci'), patch.object(instance, 'verify_python'), \
+                    patch.object(instance, 'git', side_effect=[b'', b'a' * 40]), \
+                    patch.object(instance, 'files_at', return_value={}), patch.object(instance, 'verify_local'), \
+                    patch.object(instance, 'validate_candidate', side_effect=ValueError('settings differ')), \
+                    patch.object(instance, 'backup') as backup, patch.object(instance, 'install_code') as install:
+                with self.assertRaises(ValueError):
+                    instance.deploy({'sha': 'a' * 40})
+                backup.assert_not_called()
+                install.assert_not_called()
+                self.assertFalse(instance.maintenance.exists())
+
+    def test_candidate_uses_private_overrides_and_blocks_database_or_secret_changes(self):
+        import django
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            app, state, private = (root / name for name in ('app', 'state', 'private'))
+            for path in (app / 'config', state, private):
+                path.mkdir(parents=True)
+            source = ("from pathlib import Path\nDEBUG=False\nSECRET_KEY='test-only'\n"
+                      "BASE_DIR=Path(__file__).resolve().parent.parent\n"
+                      "DATABASES={'default':{'ENGINE':'django.db.backends.sqlite3','NAME':BASE_DIR/'db.sqlite3'}}\n"
+                      "MEDIA_ROOT=BASE_DIR/'media'\nSTATIC_ROOT=BASE_DIR/'staticfiles'\n")
+            files = {'config/__init__.py': b'', 'config/settings.py': source.encode()}
+            for name, data in files.items():
+                (app / name).write_bytes(data)
+            (private / 'production_settings.py').write_text('from config.settings import *\n')
+            cfg = private / 'config.json'
+            cfg.write_text(json.dumps({'app_dir': str(app)}))
+            instance = object.__new__(worker.Worker)
+            instance.python, instance.app, instance.state = sys.executable, app, state
+            instance.config_path = cfg
+            instance.env = {**os.environ, 'DJANGO_SETTINGS_MODULE': 'production_settings',
+                            'PYTHONPATH': str(private)}
+            instance.validate_candidate(files)
+            changed = {**files, 'config/settings.py': source.replace("SECRET_KEY='test-only'", "SECRET_KEY='changed'").encode()}
+            with self.assertRaises(ValueError):
+                instance.validate_candidate(changed)
+            changed = {**files, 'config/settings.py': (source + "DATABASES['default']['NAME']='other-database'\n").encode()}
+            with self.assertRaises(ValueError):
+                instance.validate_candidate(changed)
+            self.assertEqual((app / 'config/settings.py').read_text(), source)
+
     def test_superseded_commit_never_changes_the_live_application(self):
         instance = object.__new__(worker.Worker)
         with patch.object(instance, 'verify_ci'), patch.object(instance, 'verify_python'), \
@@ -104,6 +173,11 @@ class DeploymentTests(unittest.TestCase):
             environment.chmod(0o600)
             cfg['environment_file'] = str(environment)
             instance = worker.Worker(cfg)
+            private = root / 'private'
+            private.mkdir()
+            instance.config_path = private / 'config.json'
+            instance.config_path.write_text('{}')
+            (private / 'production_settings.py').write_text('PRIVATE_PRODUCTION_SETTINGS')
             instance.adopt()
             old = json.loads(instance.manifest.read_text())
             files = {'manage.py': b'new code', 'requirements.txt': b'new dependencies',
@@ -118,6 +192,8 @@ class DeploymentTests(unittest.TestCase):
                                     {'expected_database_engine': 'django.db.backends.sqlite3'},
                                     {'ENGINE': 'django.db.backends.sqlite3', 'NAME': str(db)})):
                 instance.backup(backup, old)
+                with tarfile.open(backup / 'private-production.tar.gz') as archive:
+                    self.assertEqual(set(archive.getnames()), {'config.json', 'production.env.json', 'production_settings.py'})
                 with closing(sqlite3.connect(db)) as connection, connection:
                     connection.execute('insert into orders values (2)')
                 worker.atomic_json(backup / 'incoming.json', {'files': list(files)})

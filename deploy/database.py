@@ -14,6 +14,21 @@ import subprocess
 import sys
 import tempfile
 
+SAFE_STRICT_SQL = "SET SESSION sql_mode = CONCAT_WS(',', @@SESSION.sql_mode, 'STRICT_TRANS_TABLES')"
+
+
+def safe_session_init(db):
+    value = db.get('OPTIONS', {}).get('init_command')
+    return not value or value.strip().rstrip(';') == SAFE_STRICT_SQL
+
+
+def require_strict_mode(connection):
+    with connection.cursor() as cursor:
+        cursor.execute('SELECT @@SESSION.sql_mode')
+        modes = set(cursor.fetchone()[0].upper().split(','))
+    if not modes.intersection({'STRICT_TRANS_TABLES', 'STRICT_ALL_TABLES'}):
+        raise DiagnosticFailure('mysql_strict_mode_missing')
+
 
 class DiagnosticFailure(Exception):
     def __init__(self, code, mysql_errno=None):
@@ -177,7 +192,7 @@ def diagnose_child(cfg):
         from django.db import connections
         state['connection'] = connections['default']
         # No writes from OPTIONS.init_command during this diagnostic.
-        require(not state['db'].get('OPTIONS', {}).get('init_command'), 'init_command_requires_manual_review')
+        require(safe_session_init(state['db']), 'init_command_requires_manual_review')
         with state['connection'].cursor() as cursor:
             cursor.execute('SELECT 1')
             require(cursor.fetchone()[0] == 1, 'select_one_unexpected_result')
@@ -212,6 +227,7 @@ def diagnose_child(cfg):
         report.step('inspect', inspect_final, requires=connection_ok)
     else:
         connection_ok = report.step('select_one', connection, requires=mysql)
+        report.step('mysql_strict_mode', lambda: require_strict_mode(state['connection']), requires=connection_ok)
         metadata_ok = report.step('table_metadata', metadata, requires=connection_ok)
         policy_ok = report.step('backup_policy', policy, requires=metadata_ok)
         tools_ok = report.step('mysql_tools', lambda: diagnostic_tool_versions(cfg))
@@ -227,6 +243,11 @@ def diagnose_child(cfg):
 def identity(db):
     keys = ('ENGINE', 'NAME', 'HOST', 'PORT')
     return hashlib.sha256(json.dumps({k: str(db.get(k, '')) for k in keys}, sort_keys=True).encode()).hexdigest()
+
+
+def file_checksum(path):
+    with Path(path).open('rb') as stream:
+        return hashlib.file_digest(stream, 'sha256').hexdigest()
 
 
 def option(value):
@@ -289,6 +310,7 @@ def execute(argv, *, output=None, source=None):
 
 
 def inspect_mysql(connection):
+    require_strict_mode(connection)
     with connection.cursor() as cursor:
         cursor.execute('SELECT 1')
         cursor.execute('SELECT TABLE_NAME, ENGINE, TABLE_TYPE FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE()')
@@ -300,6 +322,10 @@ def inspect_mysql(connection):
             cursor.execute(f'SELECT COUNT(*) FROM information_schema.{table} WHERE {schema} = DATABASE()')
             if cursor.fetchone()[0]:
                 raise ValueError('Stored routines/events need a separately reviewed backup strategy')
+        if any(name == 'orders_order' for name, _, _ in rows):
+            cursor.execute("SELECT user_id FROM orders_order WHERE status='pending' GROUP BY user_id HAVING COUNT(*) > 1 LIMIT 1")
+            if cursor.fetchone() is not None:
+                raise DiagnosticFailure('duplicate_pending_orders_require_manual_review')
     return rows
 
 
@@ -356,14 +382,14 @@ def operate(action, directory, cfg, db, connection=None):
                     source.backup(target)
         (directory / 'database.json').write_text(json.dumps(metadata))
         artifact = directory / ('database.sql' if engine.endswith('mysql') else 'db.sqlite3')
-        metadata['sha256'] = hashlib.sha256(artifact.read_bytes()).hexdigest()
+        metadata['sha256'] = file_checksum(artifact)
         (directory / 'database.json').write_text(json.dumps(metadata))
         return
     saved = json.loads((directory / 'database.json').read_text())
     if any(saved.get(k) != v for k, v in metadata.items()):
         raise ValueError('Restore target differs from the backed-up database')
     artifact = directory / ('database.sql' if engine.endswith('mysql') else 'db.sqlite3')
-    if hashlib.sha256(artifact.read_bytes()).hexdigest() != saved.get('sha256'):
+    if file_checksum(artifact) != saved.get('sha256'):
         raise ValueError('Database backup checksum mismatch')
     if action == 'validate-restore':
         return
@@ -413,7 +439,49 @@ def main():
         from django.conf import settings
         from django.db import connections
         cfg = json.loads(Path(config_path).read_text())
-        sys.path.insert(0, cfg['app_dir'])
+        sys.path.insert(0, directory if action == 'runtime-signature' else cfg['app_dir'])
+        if action == 'runtime-signature':
+            # Compare before installing candidate code; never emit actual settings.
+            spec = importlib.util.find_spec(os.environ['DJANGO_SETTINGS_MODULE'])
+            require(spec is not None and spec.origin is not None, 'production_settings_missing')
+            if cfg.get('expected_database_engine') == 'django.db.backends.mysql':
+                origin = Path(spec.origin).resolve()
+                require(not any(Path(root).resolve() in origin.parents for root in (cfg['app_dir'], directory)),
+                        'mysql_production_settings_must_be_external')
+                check_file(origin, private=True)
+            # Resolve the real backend/driver against candidate settings as well.
+            # This catches a PyMySQL bootstrap lost when replacing host settings,
+            # without opening a connection or initializing application ready() hooks.
+            connections['default']
+            values = {}
+            for name in ('DATABASES', 'SECRET_KEY', 'DEBUG', 'CACHES', 'MEDIA_ROOT', 'STATIC_ROOT',
+                         'AUTH_USER_MODEL', 'ALLOWED_HOSTS', 'CSRF_TRUSTED_ORIGINS',
+                         'ZARINPAL_MERCHANT_ID', 'ZARINPAL_CALLBACK_URL', 'ZARINPAL_SANDBOX',
+                         'MELIPAYAMAK_USERNAME', 'MELIPAYAMAK_PASSWORD', 'MELIPAYAMAK_BODY_ID',
+                         'MOBILE_API_KEY_HASHES'):
+                values[name] = getattr(settings, name, None)
+            for name in dir(settings):
+                if name.startswith(('EMAIL_', 'SECURE_', 'SESSION_', 'CSRF_', 'CORS_', 'OTP_')) or name in (
+                    'REST_FRAMEWORK', 'SIMPLE_JWT', 'AUTHENTICATION_BACKENDS', 'TIME_ZONE',
+                    'LANGUAGE_CODE', 'MEDIA_URL', 'STATIC_URL', 'LOGIN_URL',
+                ):
+                    values[name] = getattr(settings, name)
+            require(values['DEBUG'] is False, 'production_debug_must_be_false')
+            # Normalize default BASE_DIR paths to their eventual live location.
+            for name in ('MEDIA_ROOT', 'STATIC_ROOT'):
+                value = str(values[name])
+                if Path(directory) in Path(value).parents:
+                    values[name] = str(Path(cfg['app_dir']) / Path(value).relative_to(directory))
+            # SQLite's default NAME is also relative to BASE_DIR in a candidate tree.
+            values['DATABASES'] = {alias: dict(db) for alias, db in values['DATABASES'].items()}
+            for db in values['DATABASES'].values():
+                if db.get('ENGINE') == 'django.db.backends.sqlite3':
+                    path = Path(db['NAME'])
+                    if Path(directory) in path.parents:
+                        db['NAME'] = str(Path(cfg['app_dir']) / path.relative_to(directory))
+            raw = json.dumps(values, sort_keys=True, default=str).encode()
+            print(json.dumps({'signature': hashlib.sha256(raw).hexdigest()}))
+            return
         operate(action, directory, cfg, settings.DATABASES['default'], connections['default'])
     except Exception:
         # No exception repr/traceback: Django drivers may embed credentials in errors.

@@ -13,6 +13,7 @@ import sqlite3
 import subprocess
 import sys
 import tarfile
+import tempfile
 import time
 import traceback
 import urllib.error
@@ -200,6 +201,33 @@ class Worker:
         self.run([self.python, str(Path(__file__).with_name('database.py').resolve()),
                   action, str(directory), str(self.config_path)])
 
+    def validate_candidate(self, files):
+        helper = str(Path(__file__).with_name('database.py').resolve())
+        def signature(root):
+            data = self.run([self.python, helper, 'runtime-signature', str(root), str(self.config_path)], capture=True)
+            return json.loads(data)['signature']
+        original = signature(self.app)
+        with tempfile.TemporaryDirectory(prefix='candidate-', dir=self.state) as temporary:
+            root = Path(temporary)
+            for name, data in files.items():
+                target = safe_path(root, name)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(data)
+            if signature(root) != original:
+                raise ValueError('Candidate changes effective production settings; preserve private overrides before deployment')
+
+    def preflight(self, sha=None):
+        self.verify_python()
+        self.git('fetch', '--no-tags', 'origin', 'main')
+        latest = self.git('rev-parse', 'FETCH_HEAD').decode().strip()
+        if sha and sha != latest:
+            raise ValueError('Requested preflight SHA is not current main')
+        files = self.files_at(latest)
+        self.verify_local(json.loads(self.manifest.read_text()), files)
+        self.validate_candidate(files)
+        self.database('inspect', self.state)
+        print('Preflight passed for commit:', latest)
+
     def git(self, *args):
         return self.run(['git', *args], cwd=self.repo, capture=True)
 
@@ -323,6 +351,21 @@ class Worker:
                 path = self.app / name
                 if path.exists():
                     archive.add(path, arcname=name, recursive=True)
+        if self.config_path.is_file():
+            with tarfile.open(directory / 'private-production.tar.gz', 'w:gz') as archive:
+                # Never recurse through an arbitrary --config parent (it might
+                # contain state/backups and recursively archive the backup itself).
+                sources = {
+                    'config.json': self.config_path,
+                    'production.env.json': Path(self.cfg['environment_file']),
+                    'production_settings.py': self.config_path.parent / 'production_settings.py',
+                }
+                for key in ('secret_file', 'github_token_file'):
+                    if self.cfg.get(key):
+                        sources[key] = Path(self.cfg[key])
+                for label, path in sources.items():
+                    if path.is_file():
+                        archive.add(path, arcname=label, recursive=False)
         (directory / 'complete').touch()
 
     def install_code(self, files, old):
@@ -361,6 +404,7 @@ class Worker:
         if old['sha'] == job['sha']:
             return 'success'
         self.verify_local(old, files)
+        self.validate_candidate(files)
         self.database('inspect', self.state)
         self.http()
         self.maintenance.touch()
@@ -391,6 +435,8 @@ class Worker:
                 time.sleep(5)
 
     def rollback(self, sha, restore_db=False, confirmation=None):
+        if self.cfg.get('DEPLOY_ENABLED', False) is not False:
+            raise ValueError('Disable host deployment before rollback')
         if not re.fullmatch('[0-9a-f]{40}', sha):
             raise ValueError('Invalid backup ID')
         if restore_db and confirmation != sha:
@@ -435,7 +481,7 @@ class Worker:
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--config', type=Path, default=CONFIG)
-    parser.add_argument('command', choices=['run', 'adopt', 'rollback', 'resume', 'check', 'check-db', 'diagnose-db'])
+    parser.add_argument('command', choices=['run', 'adopt', 'rollback', 'resume', 'check', 'check-db', 'diagnose-db', 'preflight'])
     parser.add_argument('sha', nargs='?')
     parser.add_argument('--restore-db', action='store_true')
     parser.add_argument('--confirm-db-restore')
@@ -462,6 +508,9 @@ def main():
             raise SystemExit('Another worker/operator command holds the deployment lock')
         if args.command == 'check-db':
             worker.database('inspect', worker.state)
+            return
+        if args.command == 'preflight':
+            worker.preflight(args.sha)
             return
         if args.command == 'check':
             worker.git('--version')

@@ -101,3 +101,5 @@ jobs:
         env:
           DEPLOY_TEST_MYSQL: "true"
         run: python -m unittest discover -s deploy/tests -p test_database.py -v
+      - name: Test application migrations and order constraints on MySQL
+        run: python manage.py test --settings=config.mysql_test_settings --noinput

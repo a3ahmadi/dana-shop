@@ -14,6 +14,19 @@ spec.loader.exec_module(dbtool)
 
 
 class DatabaseSecurityTests(unittest.TestCase):
+    def test_strict_session_init_is_whitelisted_without_allowing_arbitrary_sql(self):
+        self.assertTrue(dbtool.safe_session_init({'OPTIONS': {'init_command': dbtool.SAFE_STRICT_SQL}}))
+        self.assertFalse(dbtool.safe_session_init({'OPTIONS': {'init_command': dbtool.SAFE_STRICT_SQL + '; DELETE FROM orders_order'}}))
+
+    def test_non_strict_mode_is_rejected(self):
+        from unittest.mock import MagicMock
+        connection = MagicMock()
+        cursor = connection.cursor.return_value.__enter__.return_value
+        cursor.fetchone.return_value = ('NO_ENGINE_SUBSTITUTION',)
+        with self.assertRaises(dbtool.DiagnosticFailure):
+            dbtool.require_strict_mode(connection)
+        cursor.fetchone.return_value = ('NO_ENGINE_SUBSTITUTION,STRICT_TRANS_TABLES',)
+        dbtool.require_strict_mode(connection)
     def test_password_is_only_in_private_temporary_file_and_is_removed(self):
         with tempfile.TemporaryDirectory() as root:
             db = {'USER': 'tester', 'PASSWORD': 'quoted"\\password\n!', 'HOST': 'localhost'}
@@ -55,6 +68,7 @@ class DatabaseSecurityTests(unittest.TestCase):
         from unittest.mock import MagicMock
         connection = MagicMock()
         cursor = connection.cursor.return_value.__enter__.return_value
+        cursor.fetchone.return_value = ('STRICT_TRANS_TABLES',)
         cursor.fetchall.return_value = [('orders', 'MyISAM', 'BASE TABLE')]
         with self.assertRaises(ValueError):
             dbtool.inspect_mysql(connection)
@@ -77,18 +91,18 @@ class MySQLIntegrationTests(unittest.TestCase):
         connection = connections['default']
         self.assertEqual(connection.settings_dict['NAME'], 'deploy_test')
         with connection.cursor() as cursor:
-            cursor.execute('CREATE TABLE backup_probe (id INT PRIMARY KEY) ENGINE=InnoDB')
-            cursor.execute('INSERT INTO backup_probe VALUES (1)')
+            cursor.execute('CREATE TABLE backup_probe (id INT PRIMARY KEY, copy_id INT GENERATED ALWAYS AS (id * 2) STORED) ENGINE=InnoDB')
+            cursor.execute('INSERT INTO backup_probe (id) VALUES (1)')
         cfg = {'expected_database_engine': 'django.db.backends.mysql'}
         with tempfile.TemporaryDirectory() as root:
             dbtool.operate('backup', root, cfg, connection.settings_dict, connection)
             with connection.cursor() as cursor:
-                cursor.execute('INSERT INTO backup_probe VALUES (2)')
+                cursor.execute('INSERT INTO backup_probe (id) VALUES (2)')
                 cursor.execute('CREATE TABLE post_backup_table (id INT) ENGINE=InnoDB')
             dbtool.operate('restore', root, cfg, connection.settings_dict, connection)
             with connection.cursor() as cursor:
-                cursor.execute('SELECT id FROM backup_probe')
-                self.assertEqual(cursor.fetchall(), ((1,),))
+                cursor.execute('SELECT id, copy_id FROM backup_probe')
+                self.assertEqual(cursor.fetchall(), ((1, 2),))
                 cursor.execute("SHOW TABLES LIKE 'post_backup_table'")
                 self.assertEqual(cursor.fetchall(), ())
         connection.close()

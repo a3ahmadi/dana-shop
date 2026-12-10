@@ -1,5 +1,138 @@
 # CI/CD بدون SSH ورودی؛ cPanel پارس وب سرور
 
+## بازبینی پیش از اولین انتشار؛ ادامه از وضعیت آماده‌شده
+
+تمام مراحل اتصال، Manifest، Cron، Passenger و Webhook انجام شده‌اند؛ **آن‌ها را تکرار نکنید و adopt را دوباره اجرا نکنید**. انتشار فعلاً در هر دو سمت خاموش می‌ماند. فرمان‌های بخش فعال‌سازی پایین فقط برای زمان انتشار آینده‌اند؛ اکنون اجرا نکنید.
+
+### نتیجه بازبینی و دو هشدار MySQL
+
+- `mysql.W002`: اتصال strict mode ندارد. خاموش‌کردن هشدار راه‌حل نیست؛ strict mode باید برای session اتصال برقرار باشد. helper جدید نیز قبل از انتشار این موضوع را کنترل می‌کند.
+- `models.W036`: MySQL قید unique شرطی قبلی را ایجاد نمی‌کند. migration جدید `orders/0007_mysql_pending_uniqueness.py` ستون محاسبه‌شده ذخیره‌شده می‌سازد: برای pending مقدار user_id و برای بقیه NULL؛ unique معمولی روی آن برقرار می‌شود. در نتیجه چند سفارش غیرpending مجاز و pending تکراری حتی با SQL/bulk update ممنوع است. ایجاد سفارش نیز ردیف کاربر را lock می‌کند.
+- migration قبل از تغییر ساختار، pendingهای تکراری را بررسی می‌کند. در صورت وجود **هیچ سفارشی را حذف، ادغام یا لغو نمی‌کند** و متوقف می‌شود. تعیین تکلیف آن‌ها تصمیم کسب‌وکاری جداگانه است. preflight هم این وضعیت را قبل از maintenance تشخیص می‌دهد.
+- HMAC-SHA256، timestamp، محدودیت repository/main، بررسی موفقیت دو job همان SHA/attempt، lock و idempotency حفظ شده‌اند. SHA قدیمی با main جدید جایگزین نمی‌شود.
+- کد فقط از فهرست runtime نصب می‌شود. تنظیمات خصوصی خارج از app و فایل startup، .htaccess، .env، media و دیتابیس از Git جایگزین نمی‌شوند. static فقط با collectstatic تغییر می‌کند.
+- کنترل جدید قبل از نصب، تنظیمات مؤثر نسخه فعلی و candidate را مقایسه می‌کند: DATABASES (با credentialها)، SECRET_KEY، DEBUG، CACHES، مسیر media/static، AUTH_USER_MODEL، دامنه‌ها و تنظیمات پرداخت/پیامک/موبایل. فقط hash در حافظه process جابه‌جا می‌شود؛ مقدارها یا hash در لاگ چاپ نمی‌شوند. تفاوت یا خطای بارگذاری candidate باعث توقف **پیش از maintenance و نصب** می‌شود. برای MySQL، ماژول production باید فایل خصوصی خارج از app باشد.
+- snapshot کد، virtualenv، MySQL و media قبل از نصب کامل می‌شود. فایل جدید private-production.tar.gz از پوشه خصوصی تنظیمات نیز کپی می‌گیرد؛ آن هم محرمانه است و خودکار restore نمی‌شود. failure بکاپ اجازه install نمی‌دهد و maintenance روشن می‌ماند.
+- restore خودکار نداریم. restore MySQL مخرب و غیراتمیک است؛ با gate خاموش، تطابق هویت/ checksum، نسخه نجات و تأیید SHA اجرا می‌شود. شکست وسط DDL/import نیازمند رسیدگی اپراتور است. تضمین مطلق در برابر خرابی دیسک، quota، نویسنده هم‌زمان یا داده‌های ناسازگار وجود ندارد؛ بکاپ خارج از هاست و توقف تمام نویسنده‌ها لازم است.
+
+### اکنون: نصب اصلاحات بدون انتشار
+
+روی کامپیوتر فقط اصلاحات این بازبینی را ثبت کنید:
+
+```bash
+git add .github/workflows/ci-cd.yml deploy orders config/mysql_test_settings.py DEPLOYMENT.md
+git diff --cached --stat
+git commit -m "fix: harden first deployment and enforce MySQL pending order uniqueness"
+git push origin main
+```
+
+هر دو gate false بمانند. CI جدید باید هم تست‌های Django و هم MySQL backup and recovery را سبز کند؛ job MySQL اکنون migration و تمام تست‌های برنامه را نیز روی دیتابیس یک‌بارمصرف MySQL اجرا می‌کند، از جمله تست pending تکراری تاریخی. schema یا داده‌های هاست با این تست‌ها تغییر نمی‌کنند.
+
+در Terminal هاست فقط ابزار خصوصی را به‌روز کنید، نه پوشه فعال سایت و نه فایل‌های واقعی production:
+
+```bash
+git -C /home/daftard1/repositories/dana-shop fetch origin main
+git -C /home/daftard1/repositories/dana-shop merge --ff-only origin/main
+cp /home/daftard1/repositories/dana-shop/deploy/database.py /home/daftard1/.local/lib/dana-shop-deploy/database.py
+cp /home/daftard1/repositories/dana-shop/deploy/worker.py /home/daftard1/.local/lib/dana-shop-deploy/worker.py
+chmod 600 /home/daftard1/.local/lib/dana-shop-deploy/{database,worker}.py
+```
+
+فایل خصوصی موجود را با نمونه مخزن overwrite نکنید. فقط برای رفع W002، در ویرایشگر خصوصی:
+
+```bash
+nano /home/daftard1/.config/dana-shop/production_settings.py
+```
+
+بعد از تعریف DATABASES واقعی، این تنظیم را **با حفظ تمام OPTIONS فعلی** اضافه کنید:
+
+```python
+DATABASES['default'].setdefault('OPTIONS', {})
+DATABASES['default']['OPTIONS']['init_command'] = "SET SESSION sql_mode = CONCAT_WS(',', @@SESSION.sql_mode, 'STRICT_TRANS_TABLES')"
+```
+
+این دستور فقط session اتصال جدید را تغییر می‌دهد و modeهای قبلی را حفظ می‌کند؛ هیچ SET GLOBAL، تغییر schema یا داده ندارد. اگر init_command سفارشی دیگری از قبل دارید آن را کورکورانه حذف نکنید؛ ابتدا نیاز آن را بررسی کنید. تشخیص امن تنها همین دستور strict ثابت را مجاز می‌داند و SQL سفارشی دیگر را رد می‌کند. تا پیش از نصب helper جدید آن را اضافه نکنید. مقدارهای database/user/password/SECRET_KEY را تغییر ندهید و همه overrideهای اختصاصی فعلی را نگه دارید. اگر SECRET_KEY فقط در settings قدیمی بوده، همان مقدار را در environment خصوصی صریح کنید تا base جدید هم همان مقدار را ببیند.
+
+اکنون با Python پایه تأییدشده (مسیر زیر را فقط اگر در هاست متفاوت است عوض کنید):
+
+```bash
+/opt/alt/python311/bin/python3.11 /home/daftard1/.local/lib/dana-shop-deploy/worker.py diagnose-db
+/opt/alt/python311/bin/python3.11 /home/daftard1/.local/lib/dana-shop-deploy/worker.py check-db
+CANDIDATE_SHA=$(git -C /home/daftard1/repositories/dana-shop rev-parse origin/main)
+/opt/alt/python311/bin/python3.11 /home/daftard1/.local/lib/dana-shop-deploy/worker.py preflight "$CANDIDATE_SHA"
+```
+
+preflight فایل‌های candidate را فقط در پوشه موقت خصوصی می‌سازد و حذف می‌کند؛ سایت، Manifest، DB، صف، maintenance و Passenger را تغییر نمی‌دهد. fetch و SELECT مجاز انجام می‌شوند. باید `Preflight passed for commit: <SHA>` بگیرید. اگر settings تفاوت داشت، private overrideها/محیط را کامل کنید؛ برای دورزدن خطا Manifest یا مقایسه settings را حذف نکنید. خطای duplicate_pending_orders نیازمند بررسی سفارش‌هاست؛ هیچ DELETE/UPDATE خودکار اجرا نکنید. فعلاً روی هاست migrate اجرا نکنید؛ migration باید بعد از snapshot انتشار اجرا شود.
+
+تا اینجا پایان اقدامات فعلی است. gateها خاموش‌اند و مراحل موفق قبلی تکرار نمی‌شوند.
+
+### نخستین انتشار آینده؛ اکنون فعال نکنید
+
+فقط وقتی هر دو job جدید موفق، preflight همان SHA موفق، quota کافی و نسخه بکاپ خارج از هاست دارید:
+
+1. زمان کم‌ترافیک انتخاب کنید. Cronها و processهای دیگری که DB/media می‌نویسند را متوقف کنید و از پایان درخواست‌های طولانی مطمئن شوید. Cron انتشار باقی بماند. فقط guard وب، نویسنده‌های خارج از وب را متوقف نمی‌کند.
+2. مقدار SHA سبزشده و موفق در preflight را ثبت کنید. تا پایان انتشار main را تغییر ندهید.
+3. صف خصوصی را با File Manager بررسی کنید؛ رکورد queued/running یا maintenance حل‌نشده نباید وجود داشته باشد. رکوردهای قدیمی را کورکورانه پاک یا queued نکنید.
+4. در فایل config خصوصی فقط DEPLOY_ENABLED را true کنید؛ بقیه تنظیمات را حفظ کنید:
+
+```bash
+nano /home/daftard1/.config/dana-shop/config.json
+```
+
+5. در GitHub → Settings → Secrets and variables → Actions → Variables مقدار DEPLOY_ENABLED را true کنید. سپس Actions → CI / CD → Run workflow → main را اجرا کنید. آن SHA دوباره تست می‌شود و بعد از موفقیت هر دو job درخواست ارسال می‌شود. Re-run اجرای مربوط به SHA قدیمی را انتخاب نکنید.
+6. worker خودکار دوباره CI، main، Manifest، settings و DB را بررسی می‌کند؛ maintenance را فعال می‌کند، snapshot می‌گیرد و سپس pip/check/migrate/collectstatic/restart را انجام می‌دهد. اگر main عوض شده باشد انتشار قدیمی superseded می‌شود؛ هیچ نسخه تست‌نشده‌ای منتشر نمی‌شود.
+
+### مشاهده نتیجه؛ در زمان انتشار
+
+در Terminal، SHA واقعی انتخاب‌شده را جایگزین کنید:
+
+```bash
+RELEASE_SHA='REPLACE_WITH_EXACT_40_CHARACTER_COMMIT_SHA'
+tail -n 100 /home/daftard1/.local/share/dana-shop/logs/"$RELEASE_SHA".log
+cat /home/daftard1/.local/share/dana-shop/queue/"$RELEASE_SHA".json
+ls -la /home/daftard1/.local/share/dana-shop/backups/"$RELEASE_SHA"
+curl -I https://daftardana.shop/
+```
+
+انتظار: job انتشار GitHub موفق، queue.status=success، Manifest دارای همان SHA، بکاپ دارای complete و database.sql و database.json و snapshotها، نبود marker maintenance و پاسخ سایت ۲۰۰. queue فقط metadata دارد؛ لاگ و تمام بکاپ‌ها همچنان خصوصی‌اند و نباید عمومی ارسال شوند. Manifest کامل را در چت نفرستید؛ فقط SHA آن را بررسی کنید. سپس ورود، صفحه محصول، سبد خرید، ایجاد سفارش و روش امن آزمون پرداخت را بررسی کنید؛ ۲۰۰ به‌تنهایی صحت تجاری را اثبات نمی‌کند.
+
+اگر برای اولین انتشار می‌خواهید پس از موفقیت باز هم انتشار خودکار خاموش بماند، هر دو gate را دوباره false کنید؛ این کار سایت منتشرشده را برنمی‌گرداند. سپس نویسنده‌های تجاری متوقف‌شده را بر اساس نتیجه بررسی‌ها فعال کنید.
+
+### بازیابی شکست؛ بدون اقدام کور
+
+اول gate گیت‌هاب و config هاست را false و Cron انتشار را موقتاً غیرفعال کنید. منتظر پایان/توقف کنترل‌شده worker بمانید؛ rollback همان lock را می‌گیرد. تا تعیین وضعیت، maintenance را دستی پاک نکنید و migrate را دوباره اجرا نکنید؛ MySQL DDL ممکن است نیمه‌اعمال‌شده باشد.
+
+```bash
+FAILED_SHA='REPLACE_WITH_EXACT_40_CHARACTER_FAILED_COMMIT_SHA'
+ls -la /home/daftard1/.local/share/dana-shop/backups/"$FAILED_SHA"
+tail -n 100 /home/daftard1/.local/share/dana-shop/logs/"$FAILED_SHA".log
+```
+
+- خطا قبل از maintenance/settings preflight: کد و DB تغییر نکرده‌اند؛ علت را اصلاح کنید و commit جدید بسازید.
+- بکاپ شکست خورده و complete/incoming.json وجود ندارد: نصب شروع نشده است. ابتدا لاگ و Manifest را بررسی کنید؛ از snapshot ناقص restore نکنید. اگر کد سالم و DB دست‌نخورده‌اند، resume می‌تواند سایت را باز کند.
+- complete و incoming.json موجود، migration-started غایب: rollback کد/virtualenv بدون تغییر DB:
+
+```bash
+/opt/alt/python311/bin/python3.11 /home/daftard1/.local/lib/dana-shop-deploy/worker.py rollback "$FAILED_SHA"
+```
+
+- migration-started موجود: حتی اگر migrate خطا داده باشد ممکن است schema تغییر کرده باشد. برای restore کامل، ابتدا تمام نویسنده‌ها متوقف و سفارش‌های احتمالی پس از snapshot بررسی شوند. **فقط با پذیرش از دست رفتن داده‌های بعد از snapshot در مقصد**:
+
+```bash
+/opt/alt/python311/bin/python3.11 /home/daftard1/.local/lib/dana-shop-deploy/worker.py rollback "$FAILED_SHA" --restore-db --confirm-db-restore "$FAILED_SHA"
+```
+
+restore ابتدا identity و checksum را کنترل و snapshot نجات pre-restore-* می‌سازد، سپس DB را بازسازی می‌کند. شکست restore ممکن است DB را ناقص بگذارد؛ maintenance روشن می‌ماند و باید از snapshot کامل/نسخه نجات با هماهنگی پشتیبانی بازیابی شود. private-production.tar.gz، media و تنظیمات اختصاصی خودکار جایگزین نمی‌شوند. پس از rollback موفق و بررسی اپراتور:
+
+```bash
+/opt/alt/python311/bin/python3.11 /home/daftard1/.local/lib/dana-shop-deploy/worker.py resume
+curl -I https://daftardana.shop/
+```
+
+اگر انتشار قبلاً موفق شده و سفارش‌های تازه ثبت شده‌اند، بازگشت معمول با git revert و انتشار اصلاحی سازگار با schema، به‌جای restore قدیمی DB، داده‌های جدید را حفظ می‌کند. پس از بازیابی، وضعیت رکوردهای running/failed و علت اصلی باید بررسی شوند؛ بازگرداندن کورکورانه آن‌ها به queued مجاز نیست.
+
+منابع هشدارها: [Django system checks](https://docs.djangoproject.com/en/6.0/ref/checks/)، [Django database SQL mode](https://docs.djangoproject.com/en/4.2/ref/databases/#mysql-sql-mode). migration قدیمی اعمال‌شده و هشدارهای تاریخی آن بازنویسی نشده‌اند؛ قید جدید در migration بعدی اضافه می‌شود.
+
 ## تشخیص امن خطای check-db؛ بدون تکرار راه‌اندازی
 
 اگر check-db فقط پیام عمومی stderr suppressed می‌دهد، از diagnose-db استفاده کنید. این فرمان پیش از ساخت Worker اجرا می‌شود تا خطای config، مسیر یا فایل محیط هم قابل تشخیص باشد. DEPLOY_ENABLED در config باید دقیقاً false باشد؛ تشخیص آن را تغییر نمی‌دهد. هیچ migration، dump، restore، restart، maintenance یا پردازش صف اجرا نمی‌شود. تنها فایل موقت 0600 برای SELECT 1 با client ساخته و سپس حذف می‌شود.
@@ -55,7 +188,7 @@ chmod 600 /home/daftard1/.local/lib/dana-shop-deploy/{database,worker}.py
 
 در فیلد Command فقط قسمت بعد از پنج ستاره قرار می‌گیرد. دایرکتوری logs خصوصی قبلاً ساخته شده است. خروجی ساختاریافته Terminal و این لاگ قابل مقایسه‌اند؛ برای رفع خطا خاموش‌سازی stderr را حذف نکنید و هیچ printenv یا چاپ کامل settings انجام ندهید.
 
-**درباره django.setup():** این helper فقط django.conf.settings و اتصال سطح پایین/SQL مستقیم را استفاده می‌کند و مدل‌ها/ORM را import نمی‌کند. برای این مسیر محدود registry لازم نیست؛ setup عمداً اجرا نمی‌شود تا AppConfig.ready فراخوانی نشود. کدهایی که مدل/ORM یا registry لازم دارند باید setup استاندارد داشته باشند. اگر خود production_settings مدل‌ها را زودهنگام import کند، آن import را از فایل تنظیمات خارج کنید؛ setup را کورکورانه برای پنهان‌کردن مشکل اضافه نکنید. OPTIONS.init_command نیز در تشخیص قبل از اتصال رد می‌شود تا SQL سفارشی بالقوه تغییردهنده اجرا نشود. settings و bootstrap سفارشی باید فاقد عملیات نوشتن باشند؛ هیچ ابزار تشخیصی نمی‌تواند جلوی side effect دلخواه در کد تنظیمات را تضمین کند.
+**درباره django.setup():** این helper فقط django.conf.settings و اتصال سطح پایین/SQL مستقیم را استفاده می‌کند و مدل‌ها/ORM را import نمی‌کند. برای این مسیر محدود registry لازم نیست؛ setup عمداً اجرا نمی‌شود تا AppConfig.ready فراخوانی نشود. کدهایی که مدل/ORM یا registry لازم دارند باید setup استاندارد داشته باشند. اگر خود production_settings مدل‌ها را زودهنگام import کند، آن import را از فایل تنظیمات خارج کنید؛ setup را کورکورانه برای پنهان‌کردن مشکل اضافه نکنید. OPTIONS.init_command فقط برای دستور ثابتِ strict session که در بخش بازبینی آمده مجاز است؛ SQL سفارشی دیگر رد می‌شود. settings و bootstrap سفارشی باید فاقد عملیات نوشتن باشند؛ هیچ ابزار تشخیصی نمی‌تواند جلوی side effect دلخواه در کد تنظیمات را تضمین کند.
 
 **درباره مسیر import:** helper از پوشه خصوصی اجرا می‌شود؛ اکنون app_dir به sys.path اضافه می‌شود تا به cwd متکی نباشد. مسیر فایل production_settings همچنان باید در PYTHONPATH فایل محیط خصوصی باشد. اجرای مستقیم Python virtualenv بدون activate پشتیبانی می‌شود، به شرطی که sys.prefix واقعاً تطبیق داشته باشد؛ diagnose-db همین را در process فرزند می‌آزماید.
 
@@ -438,7 +571,7 @@ Secret را از File Manager با اتصال امن پنل بخوانید، ف�
 - `logs/<SHA>.log`: خروجی فرمان‌ها و traceback؛ خصوصی و حاوی اطلاعات عملیاتی.
 - `queue/<SHA>.json`: وضعیت queued، running، success، failed، superseded یا rolled_back.
 - `manifest.json`: SHA نصب‌شده و هش کد. تغییر محلی فایل مدیریت‌شده انتشار بعدی را متوقف می‌کند.
-- `backups/<SHA>/code/` و manifest: کد پیشین؛ venv/: کپی کامل virtualenv؛ database.sql یا db.sqlite3: snapshot دیتابیس؛ database.json: backend، fingerprint مقصد و checksum؛ host-data.tar.gz: media و تنظیمات داخل app. فایل‌های خصوصی production خارج از app خودکار جابه‌جا یا بازیابی نمی‌شوند؛ از آن‌ها بکاپ خصوصی مستقل بگیرید.
+- `backups/<SHA>/code/` و manifest: کد پیشین؛ venv/: کپی کامل virtualenv؛ database.sql یا db.sqlite3: snapshot دیتابیس؛ database.json: backend، fingerprint مقصد و checksum؛ host-data.tar.gz: media و تنظیمات داخل app. private-production.tar.gz نیز از پوشه خصوصی تنظیمات بکاپ می‌گیرد؛ این فایل‌ها خودکار بازیابی نمی‌شوند و نسخه خارج از هاست هم لازم است.
 - `complete` یعنی snapshotهای اولیه کامل شده‌اند؛ `migration-started` یعنی migration ممکن است بخشی یا همه تغییرات DB را انجام داده باشد.
 - پوشه‌های runtime صریحاً در worker فهرست شده‌اند. `.github`، `deploy`، مستندات و zipها وارد app نمی‌شوند. برای app جدید، فهرست runtime و ابزار خصوصی نصب‌شده را با review به‌روز کنید.
 - `.env`، `.htaccess`، `passenger_wsgi.py`، `local_settings.py`، media، SQLite، staticfiles، tmp، `.git` و virtualenv از Git کپی یا حذف نمی‌شوند. staticfiles فقط با collectstatic تغییر می‌کند؛ پاک‌سازی فایل‌های قدیمی آن انجام نمی‌شود. symlink و برخورد فایل/دایرکتوری در مسیر کد باعث توقف می‌شود.

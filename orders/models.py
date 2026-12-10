@@ -102,6 +102,19 @@ class Order(models.Model):
         verbose_name="وضعیت سفارش"
     )
 
+    # MySQL has no partial unique indexes. NULL permits many non-pending orders,
+    # while the computed user ID enforces pending uniqueness even for bulk SQL.
+    pending_user_key = models.GeneratedField(
+        expression=models.Case(
+            models.When(status="pending", then=models.F("user_id")),
+            default=models.Value(None),
+            output_field=models.BigIntegerField(),
+        ),
+        output_field=models.BigIntegerField(),
+        db_persist=True,
+        null=True,
+    )
+
     payment_status = models.CharField(
         max_length=20,
         choices=PAYMENT_STATUS_CHOICES,
@@ -130,8 +143,7 @@ class Order(models.Model):
 
         constraints = [
             models.UniqueConstraint(
-                fields=["user"],
-                condition=models.Q(status="pending"),
+                fields=["pending_user_key"],
                 name="unique_pending_order_per_user",
             )
         ]

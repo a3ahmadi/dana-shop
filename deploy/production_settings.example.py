@@ -15,6 +15,10 @@ DATABASES = {
         'PASSWORD': 'REPLACE_WITH_EXISTING_PASSWORD',
         'HOST': 'localhost',
         'PORT': '3306',
+        'OPTIONS': {
+            # Add strict mode to the existing session modes without changing globals.
+            'init_command': "SET SESSION sql_mode = CONCAT_WS(',', @@SESSION.sql_mode, 'STRICT_TRANS_TABLES')",
+        },
     }
 }
 # Also preserve other host-specific overrides (cache, payments, email, etc.).
