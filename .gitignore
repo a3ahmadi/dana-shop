@@ -55,9 +55,46 @@ dist/
 *.pem
 *.key
 *.crt
+*.p12
+*.pfx
+*.secret
+*.token
+.netrc
+_netrc
+id_rsa
+id_ed25519
+/dana-shop-actions*
+/dana-shop-known-hosts
+/.ssh/
+/.aws/
+/.config/
+/.local/
+
+# Real deployment configuration; only config.example.json belongs in Git.
+/deploy/config.json
+/deploy/*.env
+/deploy/queue/
+/deploy/logs/
+/deploy/backups/
+/backups/
+
+# Database sidecars, dumps and local archives can contain production data/secrets.
+*.sqlite3-wal
+*.sqlite3-shm
+*.sqlite
+*.sqlite3
+*.db
+*.sql
+*.sql.gz
+*.zip
+*.tar
+*.tar.gz
+*.tgz
+*.7z
 
 # Local configuration
 local_settings.py
+/tmp/restart.txt
 
 # Local source archives and pre-patch copies (may contain old secrets)
 /dana-shop.zip

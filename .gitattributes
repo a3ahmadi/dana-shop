@@ -1,0 +1,5 @@
+.github/workflows/*.yml text eol=lf
+deploy/*.sh text eol=lf
+deploy/*.py text eol=lf
+deploy/*.php text eol=lf
+deploy/*.json text eol=lf

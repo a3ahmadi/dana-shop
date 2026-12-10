@@ -1,0 +1,13 @@
+{
+  "DEPLOY_ENABLED": false,
+  "secret_file": "/home/daftard1/.config/dana-shop/webhook.secret",
+  "state_dir": "/home/daftard1/.local/share/dana-shop",
+  "repository": "a3ahmadi/dana-shop",
+  "repo_dir": "/home/daftard1/repositories/dana-shop",
+  "app_dir": "/home/daftard1/daftardana_pro",
+  "python": "/home/daftard1/virtualenv/daftardana_pro/3.11/bin/python3.11_bin",
+  "venv_dir": "/home/daftard1/virtualenv/daftardana_pro/3.11",
+  "health_url": "https://daftardana.shop/",
+  "github_token_file": "/home/daftard1/.config/dana-shop/github.token",
+  "drain_seconds": 30
+}

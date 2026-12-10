@@ -1,0 +1,436 @@
+"""Private cPanel cron worker. Standard library only; never run from public_html."""
+import argparse
+import contextlib
+import hashlib
+import io
+import json
+import os
+from pathlib import Path, PurePosixPath
+import re
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tarfile
+import time
+import traceback
+import urllib.error
+import urllib.request
+
+CONFIG = Path('/home/daftard1/.config/dana-shop/config.json')
+RUNTIME_DIRS = {'accounts', 'addresses', 'cart', 'checkouts', 'config', 'core',
+                'orders', 'payment', 'products', 'storefront'}
+RUNTIME_FILES = {'manage.py', 'requirements.txt'}
+PROTECTED = {'.env', '.htaccess', 'passenger_wsgi.py', 'local_settings.py', 'media',
+             'staticfiles', 'db.sqlite3', 'tmp', '.git', 'venv', '.venv'}
+
+
+def atomic_json(path, value):
+    temporary = path.with_suffix('.tmp')
+    temporary.write_text(json.dumps(value, indent=2), encoding='utf-8')
+    temporary.replace(path)
+
+
+def digest(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def runtime_path(name):
+    parts = PurePosixPath(name).parts
+    if not parts or name.startswith('/') or '..' in parts or '\\' in name:
+        raise ValueError('Unsafe archive/manifest path')
+    managed = parts[0] in RUNTIME_DIRS or name in RUNTIME_FILES
+    if managed and any(p in PROTECTED or p.startswith('.env.') for p in parts):
+        raise ValueError('Protected runtime path')
+    return managed
+
+
+def safe_path(root, name):
+    if not runtime_path(name):
+        raise ValueError('Not a managed runtime path')
+    target = root / name
+    for path in (target, *target.parents):
+        if path == root:
+            break
+        if path.is_symlink():
+            raise ValueError('Symlink in managed application path')
+    if root.resolve() not in target.resolve().parents:
+        raise ValueError('Path escapes application root')
+    return target
+
+
+def archive_files(raw):
+    result = {}
+    with tarfile.open(fileobj=io.BytesIO(raw)) as archive:
+        for member in archive:
+            if member.isdir():
+                continue
+            # Never extract repository symlinks, hardlinks or special files.
+            if not member.isfile():
+                raise ValueError('Repository contains a link or special file')
+            if runtime_path(member.name):
+                result[member.name] = archive.extractfile(member).read()
+    if not RUNTIME_FILES.issubset(result):
+        raise ValueError('Missing Django runtime files')
+    return result
+
+
+class Worker:
+    def __init__(self, cfg):
+        self.cfg = cfg
+        self.state = Path(cfg['state_dir'])
+        self.app = Path(cfg['app_dir'])
+        self.repo = Path(cfg['repo_dir'])
+        self.venv = Path(cfg['venv_dir'])
+        self.python = cfg['python']
+        for path in (self.state, self.app, self.repo, self.venv):
+            if not path.is_absolute() or path.is_symlink():
+                raise ValueError('Expected absolute non-symlink root paths')
+        roots = [p.resolve() for p in (self.state, self.app, self.repo, self.venv)]
+        for i, root in enumerate(roots):
+            if any(root == other or root in other.parents or other in root.parents
+                   for other in roots[i + 1:]):
+                raise ValueError('State, app, repository and virtualenv must be separate')
+        if Path(self.python).parent.resolve() != (self.venv / 'bin').resolve():
+            raise ValueError('Python must be in the configured virtualenv bin directory')
+        if not (self.venv / 'pyvenv.cfg').is_file():
+            raise ValueError('Configured virtualenv must contain pyvenv.cfg')
+        self.maintenance = self.state / 'maintenance'
+        self.manifest = self.state / 'manifest.json'
+        self.env = {**os.environ, 'DJANGO_SETTINGS_MODULE': 'config.settings',
+                    'DJANGO_DEBUG': 'false', 'GIT_TERMINAL_PROMPT': '0'}
+
+    def run(self, args, *, cwd=None, capture=False, timeout=600):
+        # Never log secrets, environment or remote URL (which may contain credentials).
+        print('Running:', Path(str(args[0])).name,
+              'git-operation' if Path(str(args[0])).name == 'git' else ' '.join(args[1:]), flush=True)
+        result = subprocess.run(args, cwd=cwd or self.app, env=self.env,
+                                stdout=subprocess.PIPE if capture else sys.stdout,
+                                stderr=subprocess.PIPE if capture else sys.stderr,
+                                timeout=timeout, check=True)
+        return result.stdout if capture else None
+
+    def git(self, *args):
+        return self.run(['git', *args], cwd=self.repo, capture=True)
+
+    def verify_python(self):
+        code = ('import sys\nfrom pathlib import Path\n'
+                f'if Path(sys.prefix).resolve()!=Path({str(self.venv)!r}).resolve():\n'
+                '    raise SystemExit("Configured Python does not activate the application virtualenv")\n'
+                'if sys.version_info[:2]!=(3,11):\n'
+                '    raise SystemExit("Application Python must be 3.11")\n'
+                'print(sys.version)')
+        self.run([self.python, '-c', code])
+
+    def github(self, route):
+        headers = {'Accept': 'application/vnd.github+json', 'User-Agent': 'dana-shop-deploy',
+                   'X-GitHub-Api-Version': '2022-11-28'}
+        token_path = Path(self.cfg['github_token_file'])
+        if token_path.is_file():
+            headers['Authorization'] = 'Bearer ' + token_path.read_text().strip()
+        url = f"https://api.github.com/repos/{self.cfg['repository']}/{route}"
+        with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=30) as response:
+            return json.load(response)
+
+    def verify_ci(self, job):
+        if not re.fullmatch('[0-9a-f]{40}', job['sha']):
+            raise ValueError('Invalid SHA')
+        for name in ('run_id', 'run_attempt'):
+            if not re.fullmatch('[1-9][0-9]{0,19}', job[name]):
+                raise ValueError('Invalid run identifier')
+        if job['repository'] != self.cfg['repository'] or job['ref'] != 'refs/heads/main':
+            raise ValueError('Wrong repository or branch')
+        route = f"actions/runs/{job['run_id']}/attempts/{job['run_attempt']}"
+        run = self.github(route)
+        if (run['head_sha'] != job['sha'] or run['head_branch'] != 'main'
+                or run['event'] not in ('push', 'workflow_dispatch')
+                or run['path'] != '.github/workflows/ci-cd.yml'
+                or run['repository']['full_name'] != self.cfg['repository']):
+            raise ValueError('Run does not match approved workflow/commit')
+        jobs = self.github(route + '/jobs?per_page=100')['jobs']
+        if not any(j['name'] == 'Django checks and tests' and j['conclusion'] == 'success'
+                   for j in jobs):
+            raise ValueError('Required CI job has not succeeded')
+
+    def files_at(self, sha):
+        return archive_files(self.git('archive', '--format=tar', sha))
+
+    def adopt(self):
+        if self.manifest.exists():
+            raise ValueError('Already adopted; do not overwrite manifest')
+        inventory = {}
+        for directory in RUNTIME_DIRS:
+            root = self.app / directory
+            if root.is_symlink():
+                raise ValueError('Runtime directories must not be symlinks')
+            if root.exists():
+                for path in root.rglob('*'):
+                    if '__pycache__' in path.parts or path.suffix == '.pyc':
+                        continue
+                    name = path.relative_to(self.app).as_posix()
+                    if path.is_symlink():
+                        raise ValueError('Resolve runtime symlinks before adoption')
+                    if path.is_file():
+                        safe_path(self.app, name)
+                        inventory[name] = digest(path)
+        for name in RUNTIME_FILES:
+            path = safe_path(self.app, name)
+            inventory[name] = digest(path)
+        atomic_json(self.manifest, {'sha': None, 'files': inventory})
+        print('Existing code inventory adopted; application files were not changed.')
+
+    def verify_local(self, manifest, incoming):
+        for name, expected in manifest['files'].items():
+            path = safe_path(self.app, name)
+            if not path.is_file() or digest(path) != expected:
+                raise ValueError(f'Local managed file changed: {name}')
+        for name in incoming:
+            path = safe_path(self.app, name)
+            if name not in manifest['files'] and path.exists():
+                raise ValueError(f'Unmanaged file collision: {name}')
+
+    def http(self, maintenance=False):
+        request = urllib.request.Request(self.cfg['health_url'], headers={'Cache-Control': 'no-cache'})
+        # Do not accept redirects as proof of this application's maintenance gate.
+        class NoRedirect(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self, *args, **kwargs):
+                return None
+        try:
+            with urllib.request.build_opener(NoRedirect()).open(request, timeout=30) as response:
+                if maintenance:
+                    raise ValueError('Maintenance guard did not return HTTP 503')
+                if response.status != 200:
+                    raise ValueError('Expected HTTP 200')
+        except urllib.error.HTTPError as error:
+            if maintenance and error.code == 503 and error.headers.get('X-Dana-Maintenance') == '1':
+                return
+            raise
+
+    def restart(self):
+        directory = self.app / 'tmp'
+        if directory.is_symlink():
+            raise ValueError('Passenger tmp must not be a symlink')
+        directory.mkdir(exist_ok=True)
+        restart = directory / 'restart.txt'
+        if restart.is_symlink():
+            raise ValueError('Passenger restart file must not be a symlink')
+        restart.touch()
+
+    def backup(self, directory, manifest):
+        directory.mkdir()
+        atomic_json(directory / 'manifest.json', manifest)
+        for name in manifest['files']:
+            source = safe_path(self.app, name)
+            target = directory / 'code' / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(source, target)
+        # Capture exact virtualenv contents before pip mutates it, including symlinks.
+        shutil.copytree(self.venv, directory / 'venv', symlinks=True)
+        # Require the production database to be the expected SQLite file.
+        check = ('from django.conf import settings\nfrom pathlib import Path\n'
+                 'd=settings.DATABASES["default"]\n'
+                 'if d["ENGINE"]!="django.db.backends.sqlite3":\n'
+                 '    raise SystemExit("Expected SQLite backend")\n'
+                 f'if Path(d["NAME"]).resolve()!=Path({str(self.app / "db.sqlite3")!r}).resolve():\n'
+                 '    raise SystemExit("Unexpected production database path")')
+        self.run([self.python, '-c',
+                  'import django; django.setup(); ' + check])
+        db = self.app / 'db.sqlite3'
+        if not db.is_file() or db.is_symlink():
+            raise ValueError('Production SQLite file is missing or symlinked')
+        with contextlib.closing(sqlite3.connect(db.as_uri() + '?mode=ro', uri=True)) as source:
+            with contextlib.closing(sqlite3.connect(directory / 'db.sqlite3')) as target:
+                source.backup(target)
+        # Recovery copies only; never restore media or host settings automatically.
+        with tarfile.open(directory / 'host-data.tar.gz', 'w:gz') as archive:
+            for name in ('media', '.env', '.htaccess', 'passenger_wsgi.py', 'local_settings.py'):
+                path = self.app / name
+                if path.exists():
+                    archive.add(path, arcname=name, recursive=True)
+        (directory / 'complete').touch()
+
+    def install_code(self, files, old):
+        # Both plans are checked before the first write or delete.
+        for name in set(files) | set(old['files']):
+            path = safe_path(self.app, name)
+            if path.exists() and not path.is_file():
+                raise ValueError('File/directory collision')
+        for name in set(old['files']) - set(files):
+            safe_path(self.app, name).unlink(missing_ok=True)
+        for name, content in files.items():
+            target = safe_path(self.app, name)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            temporary = target.with_name(target.name + '.deploy-tmp')
+            if temporary.exists() or temporary.is_symlink():
+                raise ValueError('Unexpected temporary file collision')
+            temporary.write_bytes(content)
+            temporary.replace(target)
+        # Timestamp based .pyc validation can otherwise reuse stale code after rollback.
+        for directory in RUNTIME_DIRS:
+            for cache in (self.app / directory).rglob('__pycache__'):
+                if cache.is_symlink():
+                    raise ValueError('Unexpected bytecode cache symlink')
+                shutil.rmtree(cache)
+
+    def deploy(self, job):
+        self.verify_ci(job)
+        self.verify_python()
+        # Git Version Control supplies a private source checkout, never the live app.
+        self.git('fetch', '--no-tags', 'origin', 'main')
+        latest = self.git('rev-parse', 'FETCH_HEAD').decode().strip()
+        if latest != job['sha']:
+            return 'superseded'
+        files = self.files_at(job['sha'])
+        old = json.loads(self.manifest.read_text())
+        if old['sha'] == job['sha']:
+            return 'success'
+        self.verify_local(old, files)
+        self.http()
+        self.maintenance.touch()
+        self.restart()
+        self.http(maintenance=True)  # Fail closed before code/DB/dependencies change.
+        time.sleep(max(30, int(self.cfg.get('drain_seconds', 30))))
+        backup = self.state / 'backups' / job['sha']
+        self.backup(backup, old)
+        atomic_json(backup / 'incoming.json', {'files': list(files)})
+        self.install_code(files, old)
+        self.run([self.python, '-m', 'pip', 'install', '-r', 'requirements.txt'])
+        self.run([self.python, 'manage.py', 'check', '--deploy'])
+        (backup / 'migration-started').touch()
+        self.run([self.python, 'manage.py', 'migrate', '--noinput'])
+        self.run([self.python, 'manage.py', 'collectstatic', '--noinput'])
+        atomic_json(self.manifest, {'sha': job['sha'], 'files': {
+            name: hashlib.sha256(data).hexdigest() for name, data in files.items()}})
+        self.restart()
+        self.maintenance.unlink()
+        for attempt in range(6):
+            try:
+                self.http()
+                return 'success'
+            except Exception:
+                if attempt == 5:
+                    self.maintenance.touch()
+                    raise
+                time.sleep(5)
+
+    def rollback(self, sha, restore_db=False):
+        if not re.fullmatch('[0-9a-f]{40}', sha):
+            raise ValueError('Invalid backup ID')
+        backup = self.state / 'backups' / sha
+        if not (backup / 'complete').is_file():
+            raise ValueError('Backup incomplete; inspect logs and recover manually')
+        if (backup / 'migration-started').exists() and not restore_db:
+            raise ValueError('Migration started: inspect schema; explicit --restore-db required')
+        self.maintenance.touch()
+        self.restart()
+        self.http(maintenance=True)
+        time.sleep(max(30, int(self.cfg.get('drain_seconds', 30))))
+        old = json.loads((backup / 'manifest.json').read_text())
+        names = json.loads((backup / 'incoming.json').read_text())['files']
+        files = {name: (backup / 'code' / name).read_bytes() for name in old['files']}
+        self.install_code(files, {'files': {name: '' for name in names} | old['files']})
+        # Restore venv files in place: worker must run with system Python, not this venv.
+        for entry in self.venv.iterdir():
+            if entry.is_dir() and not entry.is_symlink():
+                shutil.rmtree(entry)
+            else:
+                entry.unlink()
+        shutil.copytree(backup / 'venv', self.venv, dirs_exist_ok=True, symlinks=True)
+        if restore_db:
+            db = self.app / 'db.sqlite3'
+            # API backup into the existing DB avoids replacing a live SQLite inode/WAL.
+            rescue = self.state / 'backups' / f'pre-rollback-{time.time_ns()}.sqlite3'
+            with contextlib.closing(sqlite3.connect(db)) as live:
+                with contextlib.closing(sqlite3.connect(rescue)) as copy:
+                    live.backup(copy)
+                with contextlib.closing(sqlite3.connect(backup / 'db.sqlite3')) as source:
+                    source.backup(live)
+        self.run([self.python, 'manage.py', 'check'])
+        self.run([self.python, 'manage.py', 'collectstatic', '--noinput'])
+        atomic_json(self.manifest, old)
+        record = self.state / 'queue' / f'{sha}.json'
+        if record.is_file():
+            value = json.loads(record.read_text())
+            value['status'] = 'rolled_back'
+            atomic_json(record, value)
+        self.restart()
+        # Deliberately keep maintenance enabled until the operator explicitly resumes.
+        print('Rollback restored. Maintenance remains ON. Inspect then run resume.')
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--config', type=Path, default=CONFIG)
+    parser.add_argument('command', choices=['run', 'adopt', 'rollback', 'resume', 'check'])
+    parser.add_argument('sha', nargs='?')
+    parser.add_argument('--restore-db', action='store_true')
+    args = parser.parse_args()
+    os.umask(0o077)
+    cfg = json.loads(args.config.read_text())
+    worker = Worker(cfg)
+    if Path(sys.executable).absolute().is_relative_to(worker.venv.absolute()):
+        raise ValueError('Run worker with base Python outside the application virtualenv')
+    worker.state.mkdir(parents=True, exist_ok=True)
+    for directory in ('queue', 'logs', 'backups'):
+        (worker.state / directory).mkdir(exist_ok=True)
+    # fcntl is intentionally imported here: cPanel Linux only, helpers test on Windows.
+    import fcntl
+    with (worker.state / 'worker.lock').open('a') as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            if args.command == 'run':
+                return
+            raise SystemExit('Another worker/operator command holds the deployment lock')
+        if args.command == 'check':
+            worker.git('--version')
+            worker.verify_python()
+            worker.http()
+            print('Paths, Git, Python and HTTP checked; no deployment performed.')
+            return
+        if args.command == 'adopt':
+            worker.adopt()
+            return
+        if args.command != 'run':
+            with (worker.state / 'logs' / f'operator-{time.time_ns()}.log').open('a') as log:
+                with contextlib.redirect_stdout(log), contextlib.redirect_stderr(log):
+                    if args.command == 'rollback':
+                        worker.rollback(args.sha or '', args.restore_db)
+                    elif args.command == 'resume':
+                        worker.verify_local(json.loads(worker.manifest.read_text()), {})
+                        worker.run([worker.python, 'manage.py', 'check'])
+                        worker.maintenance.unlink(missing_ok=True)
+                        worker.restart()
+                        try:
+                            worker.http()
+                        except Exception:
+                            worker.maintenance.touch()
+                            raise
+            return
+        if cfg.get('DEPLOY_ENABLED') is not True:
+            return
+        # Never resume a crashed running job or proceed over an unresolved maintenance.
+        jobs = sorted((worker.state / 'queue').glob('*.json'), key=lambda p: p.stat().st_mtime)
+        if worker.maintenance.exists() or any(json.loads(p.read_text())['status'] == 'running' for p in jobs):
+            return
+        for path in jobs:
+            job = json.loads(path.read_text())
+            if job['status'] != 'queued':
+                continue
+            job['status'] = 'running'
+            atomic_json(path, job)
+            with (worker.state / 'logs' / f"{job['sha']}.log").open('a') as log:
+                with contextlib.redirect_stdout(log), contextlib.redirect_stderr(log):
+                    try:
+                        print('Deployment start UTC:', time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()), flush=True)
+                        job['status'] = worker.deploy(job)
+                    except Exception:
+                        traceback.print_exc()
+                        job['status'] = 'failed'
+            job['finished_at'] = int(time.time())
+            atomic_json(path, job)
+            break
+
+
+if __name__ == '__main__':
+    main()

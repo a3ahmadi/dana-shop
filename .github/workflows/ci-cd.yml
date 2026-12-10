@@ -1,0 +1,66 @@
+name: CI / CD
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Django checks and tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      DJANGO_SETTINGS_MODULE: config.test_settings
+      DJANGO_DEBUG: "true"
+      DJANGO_SECRET_KEY: ci-only-abcdefghijklmnopqrstuvwxyz-0123456789-abcdefgh
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+      - name: Install dependencies
+        run: python -m pip install -r requirements.txt
+      - name: Install PHP CLI for webhook tests
+        run: sudo apt-get update && sudo apt-get install -y php-cli
+      - name: Validate PHP receiver
+        run: |
+          php -l deploy/webhook.php
+          php -l deploy/probe.php
+      - name: Test deployment security and recovery
+        run: python -m unittest discover -s deploy/tests -v
+      - name: Check Django configuration
+        run: python manage.py check
+      - name: Check for missing migrations
+        run: python manage.py makemigrations --check --dry-run
+      - name: Run tests
+        run: python manage.py test --noinput
+      - name: Verify static files can be collected
+        run: python manage.py collectstatic --noinput
+
+  deploy:
+    name: Request cPanel deployment
+    needs: test
+    if: >-
+      vars.DEPLOY_ENABLED == 'true' &&
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    concurrency:
+      group: production-deploy
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Send signed HTTPS request and wait for result
+        env:
+          DEPLOY_WEBHOOK_URL: ${{ secrets.DEPLOY_WEBHOOK_URL }}
+          DEPLOY_WEBHOOK_SECRET: ${{ secrets.DEPLOY_WEBHOOK_SECRET }}
+        run: python deploy/notify.py
