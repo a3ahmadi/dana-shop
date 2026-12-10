@@ -127,3 +127,12 @@ class PreflightDiagnosticTests(unittest.TestCase):
         self.assertEqual(failure['reason'], 'effective_production_settings_differ')
         with self.assertRaises(ValueError):
             self.instance.validate_candidate(self.files(changed))
+
+    def test_fallback_changes_are_protected_by_preflight(self):
+        changed = self.source + "SECRET_KEY_FALLBACKS=['old-test-fixture-only']\n"
+        result = self.diagnose(changed)
+        failure = next(s for s in result['steps'] if s['stage'] == 'settings_comparison')
+        self.assertEqual(failure['status'], 'failed')
+        self.assertNotIn('old-test-fixture-only', json.dumps(result))
+        with self.assertRaises(ValueError):
+            self.instance.validate_candidate(self.files(changed))

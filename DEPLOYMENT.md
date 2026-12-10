@@ -1,5 +1,154 @@
 # CI/CD بدون SSH ورودی؛ cPanel پارس وب سرور
 
+## SECRET_KEY نسخه candidate نامعتبر است؛ انتقال امن بدون تضعیف preflight
+
+این بخش مخصوص وضعیت فعلی است: diagnose-preflight برای current موفق است و candidate در signature_settings_load با django_secret_key_invalid متوقف می‌شود. هیچ کلیدی خودکار عوض نشده و انتشار همچنان خاموش است. فایل production.env.json از نظر JSON معتبر بودن، به معنای معتبر بودن کلید داخل آن نیست.
+
+### شرایط دقیق و تشخیص بدون نمایش کلید
+
+config/settings.py در production (DEBUG=false) کلید را از DJANGO_SECRET_KEY می‌گیرد و قبل از برگشتن به overlay خصوصی اعتبارسنجی می‌کند:
+
+1. مقدار باید غیرخالی باشد.
+2. طول باید حداقل ۵۰ کاراکتر باشد؛ len پایتون ملاک است، نه byte.
+3. مقدار نباید با پیشوند دقیق و حساس به بزرگی حروف `django-insecure-` شروع شود.
+
+در کد فعلی trim، حذف پیشوند یا آزمون entropy انجام نمی‌شود. فاصله نیز جزو طول است؛ تکرار یک حرف ممکن است این guard را پاس کند، ولی کلید امنی نیست. بررسی deploy خود Django حداقل ۵ کاراکتر متمایز هم می‌خواهد (security.W009 و برای fallbackها security.W025). کوچک‌کردن حد طول، DEBUG=true، حذف prefix check، افزودن فاصله یا بریدن پیشوند برای عبور از guard راه‌حل نیست؛ تغییر حتی یک کاراکتر، از نظر رمزنگاری تعویض کلید است.
+
+SECRET_KEY که بعد از `from config.settings import *` در production_settings.py تعریف شود، نمی‌تواند خطای import base را برطرف کند؛ ابتدا DJANGO_SECRET_KEY محیط candidate باید معتبر باشد. پس از آن نیز کلید **مؤثر current** و candidate باید واقعاً یکسان باشند؛ preflight اجازه نمی‌دهد صرفاً کلید candidate را عوض کنید و live را با کلید قبلی نگه دارید.
+
+برای بررسی فقط booleanها، ابزار جدید key_check.py اضافه شده است. روی کامپیوتر اصلاحات را ثبت کنید، با هر دو gate خاموش:
+
+```bash
+git add deploy/key_check.py deploy/tests/test_key_check.py deploy/tests/test_preflight_diagnose.py deploy/database.py core/test_key_rotation.py DEPLOYMENT.md
+git commit -m "security: document guarded secret rotation and add private key checks"
+git push origin main
+```
+
+پس از موفقیت CI، در Terminal cPanel فقط clone موجود و helper خصوصی را به‌روز کنید:
+
+```bash
+git -C /home/daftard1/repositories/dana-shop fetch origin main
+git -C /home/daftard1/repositories/dana-shop merge --ff-only origin/main
+cp /home/daftard1/repositories/dana-shop/deploy/database.py /home/daftard1/.local/lib/dana-shop-deploy/database.py
+cp /home/daftard1/repositories/dana-shop/deploy/key_check.py /home/daftard1/.local/lib/dana-shop-deploy/key_check.py
+chmod 600 /home/daftard1/.local/lib/dana-shop-deploy/{database,key_check}.py
+/opt/alt/python311/bin/python3.11 /home/daftard1/.local/lib/dana-shop-deploy/key_check.py check --check-history
+```
+
+از همان Python پایه تأییدشده استفاده کنید. خروجی فقط نوع/وجود مقدار، رعایت حد طول، وجود prefix، تنوع حداقلی و تطابق با کلید literal در تاریخچه settings را گزارش می‌کند؛ مقدار، hash و طول دقیق چاپ نمی‌شود. خروج با کد یک برای کلید مردود یا کلید یافت‌شده در تاریخچه عمدی است. اگر error کلی با نام Exception آمد، بررسی کامل نشده است.
+
+check-history فقط assignmentهای literal مربوط به SECRET_KEY در تاریخچه config/settings.py را بررسی می‌کند؛ false به معنی اثبات افشانشدن نیست. اگر matches_literal_key_in_settings_history=true بود، کلید را افشاشده فرض کنید و آن را در fallback یا JWT نگه ندارید. هیچ dump از محیط، diffsettings یا چاپ SECRET_KEY اجرا نکنید.
+
+### اثر تعویض بر session، JWT و OTP
+
+- نشست‌های احراز هویت و داده session با کنارگذاشتن کلید قبلی ممکن است نامعتبر شوند؛ در این پروژه cart و checkout هم در session هستند و ممکن است نیاز به بازسازی داشته باشند. سفارش‌ها، کاربران، آدرس‌ها و hash رمز عبور با تغییر کلید حذف نمی‌شوند.
+- پروژه از SimpleJWT با پیش‌فرض HS256 و SIGNING_KEY=SECRET_KEY استفاده می‌کند. در تنظیمات مخزن access ده دقیقه و refresh هفت روز است. تعویض signer بدون اعتماد به قبلی، هر دو نوع token قبلی را فوراً رد می‌کند؛ نیازی به حذف جدول JWT یا session نیست. اگر private SIMPLE_JWT قبلاً SIGNING_KEY مستقل تعریف کرده، تعویض SECRET_KEY به‌تنهایی JWT را عوض نمی‌کند.
+- SECRET_KEY_FALLBACKS مربوط به امضاهای Django است و SimpleJWT به‌صورت خودکار آن را برای JWT امتحان نمی‌کند. صرف افزودن DJANGO_JWT_SIGNING_KEY به JSON هم کافی نیست؛ باید به SIMPLE_JWT سیم‌کشی شود.
+- hash کدهای OTP در accounts/services.py از SECRET_KEY استفاده می‌کند؛ کدهای صادرشده قبلی پس از rotation معتبر نیستند و باید OTP جدید درخواست شود. طول عمر فعلی OTP برابر ۱۲۰ ثانیه است.
+
+برای کلید کوتاه، ضعیف، با سابقه انتشار یا نامطمئن، مسیر پیشنهادی **کلید تصادفی تازه، fallback خالی و ورود مجدد مرورگر/موبایل** است. حفظ کلید مشکوک برای جلوگیری از logout، اعتماد به همان کلید را ادامه می‌دهد و امن نیست. این مسیر کاربران را حذف نمی‌کند ولی حفظ نشست/cart قبلی را هم وعده نمی‌دهد.
+
+### اکنون فقط آماده‌سازی؛ فایل فعال و سایت تغییر نمی‌کنند
+
+با gateهای خاموش، این دستور دو کلید مستقل با secrets.token_urlsafe(64) می‌سازد؛ داخل فایل خصوصی next می‌نویسد و هرگز کلید را چاپ نمی‌کند:
+
+```bash
+/opt/alt/python311/bin/python3.11 /home/daftard1/.local/lib/dana-shop-deploy/key_check.py prepare
+```
+
+فقط اگر خروجی prepared=true و activated=false دریافت شد ادامه دهید. اگر FileExistsError یا خطای دیگری آمد، همین‌جا متوقف شوید و فایل‌های next موجود را بررسی کنید؛ دستورهای بعدی را برای دورزدن خطا اجرا نکنید.
+
+```bash
+cp -p -n /home/daftard1/.config/dana-shop/production_settings.py /home/daftard1/.config/dana-shop/production_settings.next.py
+chmod 600 /home/daftard1/.config/dana-shop/production_settings.next.py
+nano /home/daftard1/.config/dana-shop/production_settings.next.py
+```
+
+فایل `/home/daftard1/.config/dana-shop/production.env.next.json` ساخته می‌شود؛ production.env.json و config.json عوض نمی‌شوند. اگر next از قبل وجود داشته باشد دستور عمداً FileExistsError می‌دهد؛ آن را کورکورانه overwrite/حذف نکنید. مقدارهای دیگر مانند Redis و پرداخت حفظ می‌شوند. اگر این نام فایل را از قبل در کاربرد دیگری دارید، قبل از cp فایل next مربوط به settings را هم بررسی کنید.
+
+در انتهای **نسخه next** تنظیمات، پس از overrideهای موجود، برای HMAC فعلی پروژه این بلوک را بگذارید؛ کلید literal وارد کد نکنید:
+
+```python
+import os
+from django.core.exceptions import ImproperlyConfigured
+
+SECRET_KEY = os.environ['DJANGO_SECRET_KEY']
+SECRET_KEY_FALLBACKS = []  # کلید قدیمی مشکوک پذیرفته نمی‌شود.
+_jwt_signer = os.environ['DJANGO_JWT_SIGNING_KEY']
+if (len(_jwt_signer) < 50 or len(set(_jwt_signer)) < 5
+        or _jwt_signer.startswith('django-insecure-')):
+    raise ImproperlyConfigured('Production JWT signing key is invalid.')
+SIMPLE_JWT = {**SIMPLE_JWT, 'SIGNING_KEY': _jwt_signer}
+```
+
+الگوریتم، lifetime و سایر گزینه‌های JWT حفظ می‌شوند. این بلوک برای الگوریتم‌های HMAC مانند HS256 است؛ اگر private production واقعاً از RSA/JWK استفاده می‌کند، با متن تصادفی جای کلید RSA را نگیرید و rotation آن signer را جداگانه طراحی کنید. تمام overrideهای DB و storage در نسخه next باید حفظ شوند.
+
+برای بررسی syntax بدون چاپ خطی که ممکن است password داخل آن باشد:
+
+```bash
+/opt/alt/python311/bin/python3.11 - <<'PY'
+import ast
+from pathlib import Path
+try:
+    ast.parse(Path('/home/daftard1/.config/dana-shop/production_settings.next.py').read_text())
+except Exception as error:
+    print({'syntax_ok': False, 'exception': type(error).__name__, 'line': getattr(error, 'lineno', None)})
+    raise SystemExit(1)
+print({'syntax_ok': True})
+PY
+```
+
+تا اینجا هیچ کلید فعالی تغییر نکرده است. طبیعی است که candidate هنوز با محیط فعال قدیمی خطای کلید بدهد؛ فایل next هنوز فعال نشده است.
+
+### اعمال rotation در زمان maintenance آینده؛ اکنون خودکار اجرا نشود
+
+این عملیات عمداً نشست/توکن قدیمی را نامعتبر می‌کند و نیاز به زمان‌بندی و اطلاع‌رسانی ورود مجدد دارد؛ با انتشار کد یکسان نیست. هر دو DEPLOY_ENABLED همچنان false می‌مانند. قبل از شروع، نویسنده‌های خارج از وب و Cron انتشار را موقتاً متوقف کنید، از پایان درخواست‌های جاری مطمئن شوید و فضای خصوصی کافی داشته باشید.
+
+```bash
+touch /home/daftard1/.local/share/dana-shop/maintenance
+curl -i https://daftardana.shop/
+```
+
+فقط پس از دیدن 503 و X-Dana-Maintenance: 1 و تخلیه درخواست‌های درحال اجرا، از فایل‌های فعال نسخه خصوصی برای بررسی حادثه بگیرید؛ این بکاپ مجوز بازگرداندن کلید افشاشده نیست:
+
+```bash
+umask 077
+ROTATION_BACKUP=$(mktemp -d /home/daftard1/.local/share/dana-shop/backups/key-rotation-XXXXXXXX)
+cp -p /home/daftard1/.config/dana-shop/production.env.json "$ROTATION_BACKUP/"
+cp -p /home/daftard1/.config/dana-shop/production_settings.py "$ROTATION_BACKUP/"
+mv /home/daftard1/.config/dana-shop/production_settings.next.py /home/daftard1/.config/dana-shop/production_settings.py
+mv /home/daftard1/.config/dana-shop/production.env.next.json /home/daftard1/.config/dana-shop/production.env.json
+chmod 600 /home/daftard1/.config/dana-shop/{production.env.json,production_settings.py}
+```
+
+فقط دو فایل خصوصی آماده‌شده جایگزین می‌شوند؛ هیچ migration یا DB UPDATE انجام نمی‌شود. تعویض دو فایل تراکنشی نیست؛ اگر وسط آن خطا شد، maintenance را نگه دارید و انتقال به **همان کلید تازه** را کامل کنید. حالا در Setup Python App دکمه Restart را بزنید و از reload همه processهای Passenger با محیط جدید اطمینان حاصل کنید؛ process قدیمی نباید با کلید قبلی ترافیک بگیرد. startup باید همان JSON فعال را پیش از import برنامه بارگذاری کند؛ صرف تغییر JSON بدون reload کافی نیست.
+
+با maintenance روشن، فقط این دو بررسی را اجرا کنید:
+
+```bash
+/opt/alt/python311/bin/python3.11 /home/daftard1/.local/lib/dana-shop-deploy/worker.py diagnose-preflight
+/opt/alt/python311/bin/python3.11 /home/daftard1/.local/lib/dana-shop-deploy/worker.py preflight
+```
+
+current و candidate باید هر دو کلید مؤثر تازه و fallback/JWT policy یکسان داشته باشند. اگر comparison شکست خورد، همگام‌سازی تنظیمات خصوصی را اصلاح کنید؛ SECRET_KEY یا SIMPLE_JWT را از مقایسه حذف نکنید. SECRET_KEY_FALLBACKS نیز اکنون صریحاً در signature محافظت می‌شود. نیازی به adopt مجدد نیست.
+
+پس از موفقیت و اطمینان از reload کامل، با فرمان resume قبلی سایت را باز کنید؛ این فرمان DB را migrate نمی‌کند و gate انتشار را روشن نمی‌کند:
+
+```bash
+/opt/alt/python311/bin/python3.11 /home/daftard1/.local/lib/dana-shop-deploy/worker.py resume
+curl -I https://daftardana.shop/
+```
+
+ورود جدید مرورگر و موبایل باید موفق، session و access/refresh قدیمی باید رد شوند و OTP تازه کار کند. token یا cookie را برای آزمون در command line/لاگ نگذارید؛ از خود مرورگر و اپ با حساب آزمایشی استفاده کنید. در صورت شکست، سایت را در maintenance نگه دارید و پیکربندی را با کلید تازه اصلاح کنید؛ rollback کد نباید کلید بازنشسته را دوباره فعال کند. بازگرداندن old env یا قراردادن old key در fallback می‌تواند امضاهای قدیمی را دوباره معتبر کند.
+
+### فقط اگر کلید قدیمی واقعاً قوی باشد و افشا نشده باشد
+
+اگر صرفاً حد طول سیاست جدید با یک کلید رمزنگاری‌شده قویِ قدیمی سازگار نیست و بررسی مستقل افشا نشدن آن را تأیید کرده، انتقال تدریجی Django با SECRET_KEY_FALLBACKS ممکن است. fallback باید موقت باشد و زمان حذف بر اساس SESSION_COOKIE_AGE واقعی و کاربردهای signing تعیین شود، نه صرفاً refresh هفت‌روزه JWT. اگر کلید در تاریخچه بوده، entropy نامعلوم/کم دارد یا W025 می‌دهد، این گزینه توصیه نمی‌شود.
+
+JWT راهکار مستقل می‌خواهد: نگه‌داشتن signer قدیمی فقط تا زمانی tokenهای قدیمی را معتبر می‌گذارد که همچنان به آن کلید اعتماد کنید؛ این روش برای کلید مشکوک مجاز نیست. SimpleJWT fallback خودکار چندکلیدی ندارد. برای سناریوی فعلی، مسیر پیش‌فرض بالا (ورود مجدد با signer مستقل تازه) ساده‌تر و امن‌تر است. ابزار prepare هیچ old fallback یا پذیرش چندکلیدی ایجاد نمی‌کند.
+
+منابع: [Django SECRET_KEY و rotation](https://docs.djangoproject.com/en/5.2/ref/settings/#secret-key)، [Django SECRET_KEY_FALLBACKS](https://docs.djangoproject.com/en/5.2/ref/settings/#secret-key-fallbacks)، [SimpleJWT SIGNING_KEY](https://django-rest-framework-simplejwt.readthedocs.io/en/stable/settings.html#signing-key).
+
 ## وقتی diagnose-db موفق است ولی runtime-signature شکست می‌خورد
 
 نسخه 847f304 در مسیر runtime-signature بررسی‌هایی بیشتر از اتصال DB انجام می‌دهد: محل خصوصی settings، ساخت backend، DEBUG با نوع bool و مقدار False، استخراج تنظیمات، نرمال‌سازی مسیرها و serialization تمام تنظیمات انتخاب‌شده. موفقیت diagnose-db تضمین نمی‌کند این مراحل هم موفق باشند. خطای گزارش‌شده در original=signature(self.app) یعنی شکست هنوز روی کد فعلی است؛ اختلاف candidate هنوز علت اثبات‌شده نیست.
