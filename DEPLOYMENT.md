@@ -1,5 +1,66 @@
 # CI/CD بدون SSH ورودی؛ cPanel پارس وب سرور
 
+## تشخیص امن خطای check-db؛ بدون تکرار راه‌اندازی
+
+اگر check-db فقط پیام عمومی stderr suppressed می‌دهد، از diagnose-db استفاده کنید. این فرمان پیش از ساخت Worker اجرا می‌شود تا خطای config، مسیر یا فایل محیط هم قابل تشخیص باشد. DEPLOY_ENABLED در config باید دقیقاً false باشد؛ تشخیص آن را تغییر نمی‌دهد. هیچ migration، dump، restore، restart، maintenance یا پردازش صف اجرا نمی‌شود. تنها فایل موقت 0600 برای SELECT 1 با client ساخته و سپس حذف می‌شود.
+
+روی کامپیوتر، فقط اصلاحات تشخیصی را ارسال کنید:
+
+```bash
+git add deploy/worker.py deploy/database.py deploy/tests/test_diagnose.py DEPLOYMENT.md
+git commit -m "fix: add safe stage-by-stage production database diagnostics"
+git push origin main
+```
+
+پس از سبزشدن CI، در Terminal cPanel فقط clone موجود و دو فایل نصب‌شده را به‌روز کنید. فایل‌های config.json، production.env.json و production_settings.py را overwrite نکنید:
+
+```bash
+git -C /home/daftard1/repositories/dana-shop fetch origin main
+git -C /home/daftard1/repositories/dana-shop merge --ff-only origin/main
+cp /home/daftard1/repositories/dana-shop/deploy/database.py /home/daftard1/.local/lib/dana-shop-deploy/database.py
+cp /home/daftard1/repositories/dana-shop/deploy/worker.py /home/daftard1/.local/lib/dana-shop-deploy/worker.py
+chmod 600 /home/daftard1/.local/lib/dana-shop-deploy/{database,worker}.py
+/opt/alt/python311/bin/python3.11 /home/daftard1/.local/lib/dana-shop-deploy/worker.py diagnose-db
+```
+
+از همان Python پایه‌ای استفاده کنید که قبلاً تأیید کرده‌اید؛ اگر مسیر متفاوت است فقط مسیر executable اول فرمان را عوض کنید. virtualenv را دستی activate نکنید؛ هدف آزمودن اجرای مستقیم Python تنظیم‌شده در config است، درست مانند Cron. diagnose-db با exit code صفر یعنی تمام مراحل موفق؛ exit code یک یعنی حداقل یک مرحله failed/skipped بوده، نه خطای عمومی قبلی.
+
+خروجی JSON مرحله‌ها را جدا می‌کند:
+
+| مرحله | بررسی |
+| --- | --- |
+| config_file | وجود، خواندن و permission فایل config و خاموش‌بودن انتشار |
+| path_app_dir / path_repo_dir / path_venv_dir / path_state_dir | دسترسی به هر مسیر و خصوصی‌بودن state |
+| interpreter_files | خواندن/اجرای Python، pyvenv.cfg و helper |
+| production_environment | JSON رشته‌ای خصوصی و وجود DJANGO_SETTINGS_MODULE |
+| virtualenv | تطابق واقعی sys.prefix با venv_dir و Python 3.11 بدون activate |
+| django_import | نصب و import کردن Django در همان interpreter |
+| production_settings | پیداشدن، permission و بارگذاری settings؛ بدون چاپ آن |
+| database_engine | backend شناخته‌شده و تطابق expected_database_engine |
+| select_one | اتصال Django و اجرای SELECT 1؛ برای SQLite اتصال mode=ro |
+| table_metadata / backup_policy | خواندن information_schema، سیاست InnoDB و routine/event |
+| mysql_tools | اجرای version/help، وجود flagهای لازم و هم‌خانواده‌بودن client/dump |
+| mysql_client_select_one | اتصال خود client با فایل رمز موقت و فقط SELECT 1 |
+| inspect | اجرای همان inspect واقعی پس از عبور از پیش‌نیازها |
+
+نام Exception و کد عددی mysql_errno از زنجیره خطا، os_errno، خطای خروج subprocess یا شماره خط SyntaxError گزارش می‌شوند. متن Exception، args، traceback، خط سورس، stderr، نام DB، user، host، password و token گزارش نمی‌شوند. stdout/stderr چاپ‌شده توسط settings و importها هم از خروجی تشخیص کنار گذاشته می‌شوند. skipped یعنی پیش‌نیاز آن مرحله شکست خورده؛ اولین failed را بررسی کنید. اگر SELECT 1 شکست بخورد، بررسی ابزارها همچنان مستقل انجام می‌شود.
+
+مثلاً OperationalError با mysql_errno=1045 به رد احراز هویت/مجوز اتصال اشاره دارد؛ 1049 نام دیتابیس نامعتبر، 2002/2003 مشکل اتصال یا socket، و 1142 رد دسترسی عملیات است. کد، مرحله و نام Exception را کنار هم بررسی کنید؛ متن محرمانه خطای اصلی لازم نیست. engine_mismatch یعنی Cron تنظیمات backend دیگری را بار کرده است. virtualenv_prefix_mismatch یعنی executable تنظیم‌شده virtualenv مورد انتظار را فعال نمی‌کند؛ نصب بودن Python 3.11 به‌تنهایی کافی نیست. module_missing / production_settings_missing / django_missing و SyntaxError نیز مرحله مشکل‌دار را مشخص می‌کنند.
+
+برای مقایسه با محیط Cron، یک Cron موقت بسازید؛ بعد از یک اجرا حذفش کنید:
+
+```cron
+* * * * * /opt/alt/python311/bin/python3.11 /home/daftard1/.local/lib/dana-shop-deploy/worker.py diagnose-db >> /home/daftard1/.local/share/dana-shop/logs/db-diagnose.log 2>&1
+```
+
+در فیلد Command فقط قسمت بعد از پنج ستاره قرار می‌گیرد. دایرکتوری logs خصوصی قبلاً ساخته شده است. خروجی ساختاریافته Terminal و این لاگ قابل مقایسه‌اند؛ برای رفع خطا خاموش‌سازی stderr را حذف نکنید و هیچ printenv یا چاپ کامل settings انجام ندهید.
+
+**درباره django.setup():** این helper فقط django.conf.settings و اتصال سطح پایین/SQL مستقیم را استفاده می‌کند و مدل‌ها/ORM را import نمی‌کند. برای این مسیر محدود registry لازم نیست؛ setup عمداً اجرا نمی‌شود تا AppConfig.ready فراخوانی نشود. کدهایی که مدل/ORM یا registry لازم دارند باید setup استاندارد داشته باشند. اگر خود production_settings مدل‌ها را زودهنگام import کند، آن import را از فایل تنظیمات خارج کنید؛ setup را کورکورانه برای پنهان‌کردن مشکل اضافه نکنید. OPTIONS.init_command نیز در تشخیص قبل از اتصال رد می‌شود تا SQL سفارشی بالقوه تغییردهنده اجرا نشود. settings و bootstrap سفارشی باید فاقد عملیات نوشتن باشند؛ هیچ ابزار تشخیصی نمی‌تواند جلوی side effect دلخواه در کد تنظیمات را تضمین کند.
+
+**درباره مسیر import:** helper از پوشه خصوصی اجرا می‌شود؛ اکنون app_dir به sys.path اضافه می‌شود تا به cwd متکی نباشد. مسیر فایل production_settings همچنان باید در PYTHONPATH فایل محیط خصوصی باشد. اجرای مستقیم Python virtualenv بدون activate پشتیبانی می‌شود، به شرطی که sys.prefix واقعاً تطبیق داشته باشد؛ diagnose-db همین را در process فرزند می‌آزماید.
+
+تست‌ها import در یک virtualenv واقعی بدون activate، فایل settings نویزی و SyntaxError، عدم تغییر فایل SQLite، حفظ کد خطای MySQL بدون متن محرمانه و SELECT-only بودن client را پوشش می‌دهند. نسخه قبلی check-db به‌تنهایی علت شکست هاست را مشخص نمی‌کرد؛ بعد از نصب این نسخه، خروجی JSON تشخیص لازم است. این قابلیت مجوزهای کامل dump/restore را اثبات نمی‌کند؛ فقط ابزارها و SELECT/metadata را می‌آزماید.
+
 یادداشت رفع خطای CI: job بکاپ MySQL روی ubuntu-24.04 ثابت شده است. clientهای ازپیش‌نصب‌شده MySQL استفاده و وابستگی‌های build با --no-upgrade نصب می‌شوند؛ نصب مجدد mysql-client که ممکن بود mysql-server میزبان runner را ارتقا دهد حذف شده است. دیتابیس تست همچنان سرویس یک‌بارمصرف mysql:8.0 است. این اصلاح به تغییر هاست یا دیتابیس اصلی نیاز ندارد.
 
 ## ادامه از مرحله چهارم: MySQL و نبود فایل .env

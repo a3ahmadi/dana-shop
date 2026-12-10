@@ -3,6 +3,7 @@ import argparse
 import contextlib
 import hashlib
 import io
+import importlib.util
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -23,6 +24,74 @@ RUNTIME_DIRS = {'accounts', 'addresses', 'cart', 'checkouts', 'config', 'core',
 RUNTIME_FILES = {'manage.py', 'requirements.txt'}
 PROTECTED = {'.env', '.htaccess', 'passenger_wsgi.py', 'local_settings.py', 'media',
              'staticfiles', 'db.sqlite3', 'tmp', '.git', 'venv', '.venv'}
+
+
+def diagnose_database(config_path):
+    # Bypass Worker construction: broken paths/environment must also be diagnosable.
+    spec = importlib.util.spec_from_file_location('dana_database_diagnostic', Path(__file__).with_name('database.py'))
+    helper = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(helper)
+    report = helper.DiagnosticReport()
+    state = {}
+
+    def config_load():
+        helper.check_file(config_path, private=True)
+        state['cfg'] = json.loads(Path(config_path).read_text())
+        helper.require(state['cfg'].get('DEPLOY_ENABLED') is False, 'disable_deployment_before_diagnosis')
+
+    def path_check(key):
+        cfg = state['cfg']
+        path = Path(cfg[key])
+        helper.require(path.is_absolute() and path.is_dir() and os.access(path, os.R_OK | os.X_OK), 'directory_unavailable')
+        if key == 'state_dir' and os.name == 'posix':
+            helper.require(not path.stat().st_mode & 0o077, 'state_directory_requires_0700')
+
+    def interpreter_paths():
+        cfg = state['cfg']
+        helper.check_file(cfg['python'], executable=True)
+        helper.check_file(Path(cfg['venv_dir']) / 'pyvenv.cfg')
+        helper.check_file(Path(__file__).with_name('database.py').resolve())
+
+    def environment():
+        cfg = state['cfg']
+        path = Path(cfg['environment_file'])
+        helper.check_file(path, private=True)
+        helper.require(not any(Path(cfg[key]).resolve() in path.resolve().parents
+                               for key in ('app_dir', 'repo_dir')), 'environment_must_be_private')
+        value = json.loads(path.read_text())
+        helper.require(isinstance(value, dict) and all(isinstance(v, str) for v in value.values()), 'environment_values_must_be_strings')
+        helper.require(bool(value.get('DJANGO_SETTINGS_MODULE')), 'settings_module_unset')
+        state['env'] = {**os.environ, **value, 'DJANGO_DEBUG': 'false'}
+
+    config_ok = report.step('config_file', config_load)
+    path_results = [report.step('path_' + key, lambda key=key: path_check(key), requires=config_ok)
+                    for key in ('app_dir', 'repo_dir', 'venv_dir', 'state_dir')]
+    interpreter_ok = report.step('interpreter_files', interpreter_paths, requires=config_ok)
+    paths_ok = all(path_results) and interpreter_ok
+    env_ok = report.step('production_environment', environment, requires=config_ok)
+    if paths_ok and env_ok:
+        cfg = state['cfg']
+        try:
+            child = subprocess.run([cfg['python'], str(Path(__file__).with_name('database.py').resolve()),
+                                    'diagnose', cfg['state_dir'], str(Path(config_path).resolve())],
+                                   cwd=cfg['app_dir'], env=state['env'], capture_output=True, timeout=120)
+            # Only structured allowlisted fields are forwarded. Never raw stderr/stdout.
+            result = json.loads(child.stdout)
+            helper.require(result.get('diagnostic') == 'diagnose-db-v1', 'invalid_child_report')
+            allowed = {'stage', 'status', 'reason', 'exception', 'mysql_errno', 'os_errno', 'line',
+                       'exit_code', 'engine', 'engine_matches', 'django_setup_executed',
+                       'prefix_matches', 'manual_activation_required', 'dump_family', 'dump_version',
+                       'client_family', 'client_version'}
+            report.steps.extend({k: v for k, v in step.items() if k in allowed} for step in result['steps'])
+            if child.returncode and result.get('success'):
+                raise helper.DiagnosticFailure('child_exit_report_mismatch')
+        except Exception as error:
+            report.steps.append({'stage': 'diagnostic_subprocess', 'status': 'failed', **helper.safe_exception(error)})
+    else:
+        report.step('diagnostic_subprocess', lambda: None, requires=False)
+    result = report.output()
+    print(json.dumps(result, indent=2))
+    return 0 if result['success'] else 1
 
 
 def atomic_json(path, value):
@@ -366,12 +435,14 @@ class Worker:
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--config', type=Path, default=CONFIG)
-    parser.add_argument('command', choices=['run', 'adopt', 'rollback', 'resume', 'check', 'check-db'])
+    parser.add_argument('command', choices=['run', 'adopt', 'rollback', 'resume', 'check', 'check-db', 'diagnose-db'])
     parser.add_argument('sha', nargs='?')
     parser.add_argument('--restore-db', action='store_true')
     parser.add_argument('--confirm-db-restore')
     args = parser.parse_args()
     os.umask(0o077)
+    if args.command == 'diagnose-db':
+        raise SystemExit(diagnose_database(args.config))
     cfg = json.loads(args.config.read_text())
     worker = Worker(cfg)
     worker.config_path = args.config.resolve()
