@@ -67,7 +67,8 @@ jobs:
 
   mysql-backup-test:
     name: MySQL backup and recovery
-    runs-on: ubuntu-latest
+    # Keep the host client on the MySQL 8.0 family used by the disposable service.
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     services:
       mysql:
@@ -86,7 +87,15 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-      - run: sudo apt-get update && sudo apt-get install -y default-libmysqlclient-dev mysql-client pkg-config
+      - name: Prepare MySQL client build dependencies without upgrading the host server
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends --no-upgrade default-libmysqlclient-dev pkg-config
+          command -v mysql
+          command -v mysqldump
+          mysql --version
+          mysqldump --version
+          pkg-config --exists mysqlclient
       - run: python -m pip install -r requirements.txt mysqlclient
       - name: Test backup and restore on disposable MySQL
         env:
