@@ -1,5 +1,70 @@
 # CI/CD بدون SSH ورودی؛ cPanel پارس وب سرور
 
+## وقتی diagnose-db موفق است ولی runtime-signature شکست می‌خورد
+
+نسخه 847f304 در مسیر runtime-signature بررسی‌هایی بیشتر از اتصال DB انجام می‌دهد: محل خصوصی settings، ساخت backend، DEBUG با نوع bool و مقدار False، استخراج تنظیمات، نرمال‌سازی مسیرها و serialization تمام تنظیمات انتخاب‌شده. موفقیت diagnose-db تضمین نمی‌کند این مراحل هم موفق باشند. خطای گزارش‌شده در original=signature(self.app) یعنی شکست هنوز روی کد فعلی است؛ اختلاف candidate هنوز علت اثبات‌شده نیست.
+
+ابزار جدید `diagnose-preflight` دقیقاً همان تابع مشترک runtime-signature را روی نسخه فعلی و candidate اجرا می‌کند؛ مسیر تشخیصی جداگانه با قواعد آسان‌تر ندارد. قواعد قبلی حفظ و STORAGES نیز به حفاظت افزوده شده است. Runtime-signature اکنون خروجی ساختاریافته دارد؛ **worker.py و database.py باید با هم به‌روز شوند**. محافظ تنظیمات، چک DEBUG، محل production و کنترل backend را حذف نکنید.
+
+### فقط به‌روزرسانی دو ابزار و اجرای تشخیص
+
+روی کامپیوتر:
+
+```bash
+git add deploy/worker.py deploy/database.py deploy/tests/test_preflight_diagnose.py DEPLOYMENT.md
+git commit -m "fix: diagnose preflight runtime settings safely"
+git push origin main
+```
+
+پس از سبزشدن CI، در Terminal cPanel:
+
+```bash
+git -C /home/daftard1/repositories/dana-shop fetch origin main
+git -C /home/daftard1/repositories/dana-shop merge --ff-only origin/main
+cp /home/daftard1/repositories/dana-shop/deploy/database.py /home/daftard1/.local/lib/dana-shop-deploy/database.py
+cp /home/daftard1/repositories/dana-shop/deploy/worker.py /home/daftard1/.local/lib/dana-shop-deploy/worker.py
+chmod 600 /home/daftard1/.local/lib/dana-shop-deploy/{database,worker}.py
+/opt/alt/python311/bin/python3.11 /home/daftard1/.local/lib/dana-shop-deploy/worker.py diagnose-preflight
+```
+
+مسیر Python پایه همان مسیر قبلاً تأییدشده شماست. هیچ فایل واقعی config یا production را از مخزن کپی نکنید. gateهای GitHub و هاست false بمانند. این فرمان fetch یا checkout نمی‌کند؛ از origin/main که در فرمان‌های بالا دریافت شده استفاده می‌کند. Manifest را نمی‌سازد یا بازنویسی نمی‌کند؛ adopt، مراحل اتصال، diagnose-db و راه‌اندازی Cron را تکرار نکنید.
+
+فرمان از کد فعلی و archive همان SHA در origin/main استفاده می‌کند. candidate تنها داخل دایرکتوری موقت خصوصی ساخته و حذف می‌شود. هیچ نصب کد، pip، migration، dump، restore، restart، maintenance، ساخت storage یا اتصال Redis/MySQL انجام نمی‌شود. backend فقط import/construct می‌شود؛ cursor/ensure_connection فراخوانی نمی‌شود. AppConfig.ready و django.setup هم اجرا نمی‌شوند. نوشتن pyc در source با PYTHONDONTWRITEBYTECODE=1 غیرفعال است. مثل همه بارگذاری‌های settings، خود کد سفارشی تنظیمات باید فاقد side effect باشد؛ ابزار نمی‌تواند عملیات دلخواه داخل یک settings سفارشی را تضمیناً خنثی کند.
+
+### خواندن خروجی و اقدام متناسب
+
+خروجی JSON دارای scope=current یا scope=candidate است؛ تنها اولین failed هر scope را همراه exception و reason بررسی کنید. skipped پیامد شکست پیش‌نیاز است. exit code صفر یعنی همه مراحل و مقایسه موفق، یک یعنی بررسی ناموفق. هیچ مقدار تنظیمات، متن Exception، source line، raw stdout/stderr یا fingerprint در خروجی عمومی نیست؛ حتی اگر settings یا یک object هنگام import/str اطلاعات چاپ کند، در گزارش تشخیصی بازتاب داده نمی‌شود.
+
+| مرحله | معنی / اقدام |
+| --- | --- |
+| preflight_bootstrap | فایل config، فایل محیط خصوصی یا ساخت Worker مشکل دارد؛ نوع Exception گزارش می‌شود. |
+| signature_import_path | ریشه source یا sys.prefix مشکل دارد؛ root انتخاب‌شده صریحاً اول sys.path قرار می‌گیرد. |
+| signature_settings_location | ماژول production پیدا نشده، permission مناسب نیست یا برای MySQL داخل app قرار دارد. |
+| signature_settings_load | خطای import، SyntaxError یا متغیر production ضروری؛ فقط نوع/شماره خط یا reason ثابت گزارش می‌شود. |
+| signature_backend_import | مشکل driver/bootstrap/backend؛ هنوز اتصال DB باز نشده است. |
+| signature_production_debug | مقدار مؤثر DEBUG دقیقاً bool False نیست؛ diagnose-db قبلی این شرط را نداشت. |
+| setting.CACHES / setting.STORAGES و دیگر settingها | خطا هنگام دسترسی به همان تنظیم؛ مقدار آن چاپ نمی‌شود. |
+| normalize.MEDIA_ROOT / normalize.STATIC_ROOT | تبدیل مسیر همان تنظیم مشکل دارد. |
+| serialize.CACHES / serialize.STORAGES / serialize.SIMPLE_JWT و غیره | object یا ساختار تنظیم در JSON تبدیل نمی‌شود؛ ممکن است __str__ سفارشی خطا دهد یا کلیدهای mapping با sort_keys ناسازگار باشند. |
+| signature_fingerprint | مرحله نهایی فقط بعد از موفقیت تمام مراحل اجرا می‌شود؛ digest صرفاً IPC خصوصی است. |
+| candidate_archive / manifest_validation | source محلی یا تغییرات کد روی هاست مانع بررسی است؛ manifest را برای دورزدن خطا بازنویسی نکنید. |
+| settings_comparison | هر دو signature ساخته شده‌اند ولی مقادیر مؤثر تفاوت دارند؛ هیچ value یا hash چاپ نمی‌شود. |
+
+اقدام را فقط بر اساس failed واقعی انجام دهید:
+
+- اگر reason برابر production_debug_must_be_false بود، در ویرایشگر خصوصی بررسی کنید DEBUG در production_settings دقیقاً `False` باشد، نه True و نه رشته `"false"`. فعلاً تنظیم را خودکار تغییر نمی‌دهیم؛ علت باید از گزارش تأیید شود. وجود DJANGO_DEBUG=false در JSON به‌تنهایی hardcode یا تبدیل اشتباه bool در Python را اصلاح نمی‌کند.
+- برای settings_module_missing/location، PYTHONPATH فایل محیط خصوصی و محل production_settings.py را بررسی کنید؛ مجوز را عمومی یا فایل را به document root منتقل نکنید.
+- برای backend_import، driver و bootstrap فعلی PyMySQL/MySQLdb را در ماژول خصوصی بررسی کنید. django.setup را کورکورانه اضافه نکنید.
+- برای storage/cache، تعریف STORAGES و CACHES باید configuration باشد، نه instance زنده client یا storage. URL/رمز Redis یا کلید storage را چاپ نکنید. تشخیص به سرویس آن‌ها وصل نمی‌شود؛ خطای serialization به‌تنهایی اثبات قطع Redis/storage نیست. هیچ اتصال خارجی را صرفاً برای رفع signature تغییر ندهید.
+- برای media/static، نوع و مقدار مسیر را فقط در ویرایشگر خصوصی بررسی کنید؛ برای عبور از preflight آن‌ها را به مسیر دیگری منتقل نکنید.
+- اگر هر دو scope موفق و تنها comparison ناموفق است، overrideهای production نسخه جدید را حفظ کنید؛ حذف یک setting از مقایسه، بازنویسی Manifest یا قبول خودکار اختلاف راه‌حل نیست.
+
+بعد از رفع علت مشخص‌شده، فقط diagnose-preflight و سپس preflight را دوباره اجرا کنید؛ نیازی به migrate یا بازسازی manifest نیست. رفع واقعی خطای هاست تا دریافت گزارش جدید قطعی نیست.
+
+برای ثبت خروجی در فایل خصوصی و مقایسه با Cron، در صورت نیاز همین فرمان را با redirect به logs/preflight-diagnose.json اجرا کنید یا یک Cron موقت با همین executable بسازید؛ بعد از یک اجرا حذف کنید. هیچ نیازی به activate دستی virtualenv، SSH ورودی یا تغییر سایت زنده نیست.
+
+تست‌ها موارد زیر را پوشش می‌دهند: شکست DEBUG روی نسخه فعلی، خطای serialization cache و storage با canary محرمانه، خطای MEDIA_ROOT، مقایسه ناموفق storage با حفظ محافظ، و موفقیت با Redis/storage/appهایی که اصلاً قابل import نیستند تا ثابت شود instance/registry/connection ساخته نشده است. تست‌ها همچنین ثابت می‌کنند DB فایل جدید، media، maintenance، pyc یا تغییر Manifest ایجاد نمی‌شود.
+
 ## بازبینی پیش از اولین انتشار؛ ادامه از وضعیت آماده‌شده
 
 تمام مراحل اتصال، Manifest، Cron، Passenger و Webhook انجام شده‌اند؛ **آن‌ها را تکرار نکنید و adopt را دوباره اجرا نکنید**. انتشار فعلاً در هر دو سمت خاموش می‌ماند. فرمان‌های بخش فعال‌سازی پایین فقط برای زمان انتشار آینده‌اند؛ اکنون اجرا نکنید.

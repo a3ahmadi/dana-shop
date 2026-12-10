@@ -250,6 +250,125 @@ def file_checksum(path):
         return hashlib.file_digest(stream, 'sha256').hexdigest()
 
 
+SIGNATURE_SETTINGS = (
+    'DATABASES', 'SECRET_KEY', 'DEBUG', 'CACHES', 'MEDIA_ROOT', 'STATIC_ROOT',
+    'STORAGES', 'AUTH_USER_MODEL', 'ALLOWED_HOSTS', 'CSRF_TRUSTED_ORIGINS',
+    'ZARINPAL_MERCHANT_ID', 'ZARINPAL_CALLBACK_URL', 'ZARINPAL_SANDBOX',
+    'MELIPAYAMAK_USERNAME', 'MELIPAYAMAK_PASSWORD', 'MELIPAYAMAK_BODY_ID',
+    'MOBILE_API_KEY_HASHES', 'REST_FRAMEWORK', 'SIMPLE_JWT',
+    'AUTHENTICATION_BACKENDS', 'TIME_ZONE', 'LANGUAGE_CODE', 'MEDIA_URL',
+    'STATIC_URL', 'LOGIN_URL',
+)
+SIGNATURE_PREFIXES = ('EMAIL_', 'SECURE_', 'SESSION_', 'CSRF_', 'CORS_', 'OTP_')
+
+
+def runtime_signature(cfg, directory):
+    """One shared implementation for the guard and diagnostics, no setup/DB I/O.
+
+    The returned digest is private subprocess IPC, not user-facing diagnostic data.
+    No storage/cache instances, Redis connections or model registry are initialized.
+    """
+    report, state, values = DiagnosticReport(), {}, {}
+
+    def paths():
+        root = Path(directory).resolve()
+        require(root.is_dir(), 'source_root_unavailable')
+        sys.path.insert(0, str(root))
+        state['root'] = root
+        if cfg.get('venv_dir'):
+            require(Path(sys.prefix).resolve() == Path(cfg['venv_dir']).resolve(), 'virtualenv_prefix_mismatch')
+        return {'source_root_first': True}
+
+    def framework():
+        importlib.import_module('django')
+
+    def location():
+        module = os.environ.get('DJANGO_SETTINGS_MODULE')
+        require(bool(module), 'settings_module_unset')
+        spec = importlib.util.find_spec(module)
+        require(spec is not None and spec.origin is not None, 'production_settings_missing')
+        if cfg.get('expected_database_engine') == 'django.db.backends.mysql':
+            origin = Path(spec.origin).resolve()
+            require(not any(Path(root).resolve() in origin.parents for root in (cfg['app_dir'], directory)),
+                    'mysql_production_settings_must_be_external')
+            check_file(origin, private=True)
+
+    def settings_load():
+        from django.conf import settings
+        # Force the lazy settings only here, after the source path and spec check.
+        settings.DATABASES
+        state['settings'] = settings
+
+    def backend():
+        from django.db import connections
+        connections['default']  # import/construct only, no ensure_connection/cursor
+
+    path_ok = report.step('signature_import_path', paths)
+    django_ok = report.step('signature_django_import', framework, requires=path_ok)
+    location_ok = report.step('signature_settings_location', location, requires=django_ok)
+    loaded = report.step('signature_settings_load', settings_load, requires=location_ok)
+    report.step('signature_backend_import', backend, requires=loaded)
+    names = set(SIGNATURE_SETTINGS)
+
+    def discover():
+        state['dynamic_names'] = {name for name in dir(state['settings']) if name.startswith(SIGNATURE_PREFIXES)}
+        names.update(state['dynamic_names'])
+
+    discovered = report.step('signature_setting_names', discover, requires=loaded)
+    if discovered:
+        from django.conf import global_settings
+        known_names = set(dir(global_settings)) | set(SIGNATURE_SETTINGS)
+        for name in sorted(names):
+            # Unknown custom names may themselves contain secrets: do not echo them.
+            label = name if name in known_names else 'custom_setting'
+            def read(name=name):
+                values[name] = (getattr(state['settings'], name) if name in state['dynamic_names']
+                                else getattr(state['settings'], name, None))
+            report.step('setting.' + label, read)
+
+    def debug_policy():
+        require(values['DEBUG'] is False, 'production_debug_must_be_false')
+
+    report.step('signature_production_debug', debug_policy, requires='DEBUG' in values)
+
+    def normalize_path(name):
+        value = str(values[name])
+        root = state['root']
+        if root in Path(value).parents:
+            values[name] = str(Path(cfg['app_dir']) / Path(value).relative_to(root))
+
+    for name in ('MEDIA_ROOT', 'STATIC_ROOT'):
+        report.step('normalize.' + name, lambda name=name: normalize_path(name), requires=name in values)
+
+    def normalize_sqlite():
+        values['DATABASES'] = {alias: dict(db) for alias, db in values['DATABASES'].items()}
+        for db in values['DATABASES'].values():
+            if db.get('ENGINE') == 'django.db.backends.sqlite3':
+                path = Path(db['NAME'])
+                if state['root'] in path.parents:
+                    db['NAME'] = str(Path(cfg['app_dir']) / path.relative_to(state['root']))
+
+    report.step('normalize.DATABASES', normalize_sqlite, requires='DATABASES' in values)
+    # Identify serialization failures by known setting name, never the value/repr.
+    if discovered:
+        for name in sorted(values):
+            label = name if name in known_names else 'custom_setting'
+            report.step('serialize.' + label, lambda name=name: (
+                json.dumps(values[name], sort_keys=True, default=str) and None))
+    digest_value = None
+    def fingerprint():
+        nonlocal digest_value
+        raw = json.dumps(values, sort_keys=True, default=str).encode()
+        digest_value = hashlib.sha256(raw).hexdigest()
+
+    report.step('signature_fingerprint', fingerprint,
+                requires=all(s['status'] == 'ok' for s in report.steps))
+    result = report.output()
+    result['diagnostic'] = 'diagnose-preflight-v1'
+    result['_signature'] = digest_value
+    return result
+
+
 def option(value):
     value = str(value)
     if '\x00' in value:
@@ -420,6 +539,18 @@ def operate(action, directory, cfg, db, connection=None):
 def main():
     os.umask(0o077)
     action, directory, config_path = sys.argv[1:]
+    if action == 'runtime-signature':
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            try:
+                cfg = json.loads(Path(config_path).read_text())
+                result = runtime_signature(cfg, directory)
+            except Exception as error:
+                result = {'diagnostic': 'diagnose-preflight-v1', 'read_only': True,
+                          'success': False, '_signature': None,
+                          'steps': [{'stage': 'signature_bootstrap', 'status': 'failed', **safe_exception(error)}]}
+        # Private IPC; worker strips the digest and never forwards raw output.
+        print(json.dumps(result))
+        raise SystemExit(0 if result['success'] else 1)
     if action == 'diagnose':
         report = DiagnosticReport()
         def diagnostic():
@@ -439,49 +570,7 @@ def main():
         from django.conf import settings
         from django.db import connections
         cfg = json.loads(Path(config_path).read_text())
-        sys.path.insert(0, directory if action == 'runtime-signature' else cfg['app_dir'])
-        if action == 'runtime-signature':
-            # Compare before installing candidate code; never emit actual settings.
-            spec = importlib.util.find_spec(os.environ['DJANGO_SETTINGS_MODULE'])
-            require(spec is not None and spec.origin is not None, 'production_settings_missing')
-            if cfg.get('expected_database_engine') == 'django.db.backends.mysql':
-                origin = Path(spec.origin).resolve()
-                require(not any(Path(root).resolve() in origin.parents for root in (cfg['app_dir'], directory)),
-                        'mysql_production_settings_must_be_external')
-                check_file(origin, private=True)
-            # Resolve the real backend/driver against candidate settings as well.
-            # This catches a PyMySQL bootstrap lost when replacing host settings,
-            # without opening a connection or initializing application ready() hooks.
-            connections['default']
-            values = {}
-            for name in ('DATABASES', 'SECRET_KEY', 'DEBUG', 'CACHES', 'MEDIA_ROOT', 'STATIC_ROOT',
-                         'AUTH_USER_MODEL', 'ALLOWED_HOSTS', 'CSRF_TRUSTED_ORIGINS',
-                         'ZARINPAL_MERCHANT_ID', 'ZARINPAL_CALLBACK_URL', 'ZARINPAL_SANDBOX',
-                         'MELIPAYAMAK_USERNAME', 'MELIPAYAMAK_PASSWORD', 'MELIPAYAMAK_BODY_ID',
-                         'MOBILE_API_KEY_HASHES'):
-                values[name] = getattr(settings, name, None)
-            for name in dir(settings):
-                if name.startswith(('EMAIL_', 'SECURE_', 'SESSION_', 'CSRF_', 'CORS_', 'OTP_')) or name in (
-                    'REST_FRAMEWORK', 'SIMPLE_JWT', 'AUTHENTICATION_BACKENDS', 'TIME_ZONE',
-                    'LANGUAGE_CODE', 'MEDIA_URL', 'STATIC_URL', 'LOGIN_URL',
-                ):
-                    values[name] = getattr(settings, name)
-            require(values['DEBUG'] is False, 'production_debug_must_be_false')
-            # Normalize default BASE_DIR paths to their eventual live location.
-            for name in ('MEDIA_ROOT', 'STATIC_ROOT'):
-                value = str(values[name])
-                if Path(directory) in Path(value).parents:
-                    values[name] = str(Path(cfg['app_dir']) / Path(value).relative_to(directory))
-            # SQLite's default NAME is also relative to BASE_DIR in a candidate tree.
-            values['DATABASES'] = {alias: dict(db) for alias, db in values['DATABASES'].items()}
-            for db in values['DATABASES'].values():
-                if db.get('ENGINE') == 'django.db.backends.sqlite3':
-                    path = Path(db['NAME'])
-                    if Path(directory) in path.parents:
-                        db['NAME'] = str(Path(cfg['app_dir']) / path.relative_to(directory))
-            raw = json.dumps(values, sort_keys=True, default=str).encode()
-            print(json.dumps({'signature': hashlib.sha256(raw).hexdigest()}))
-            return
+        sys.path.insert(0, cfg['app_dir'])
         operate(action, directory, cfg, settings.DATABASES['default'], connections['default'])
     except Exception:
         # No exception repr/traceback: Django drivers may embed credentials in errors.
