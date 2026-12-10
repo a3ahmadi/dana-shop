@@ -72,6 +72,10 @@ id_ed25519
 
 # Real deployment configuration; only config.example.json belongs in Git.
 /deploy/config.json
+/deploy/production.env.json
+/deploy/production_settings.py
+production.env.json
+production_settings.py
 /deploy/*.env
 /deploy/queue/
 /deploy/logs/

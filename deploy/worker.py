@@ -78,6 +78,7 @@ def archive_files(raw):
 class Worker:
     def __init__(self, cfg):
         self.cfg = cfg
+        self.config_path = CONFIG
         self.state = Path(cfg['state_dir'])
         self.app = Path(cfg['app_dir'])
         self.repo = Path(cfg['repo_dir'])
@@ -97,18 +98,38 @@ class Worker:
             raise ValueError('Configured virtualenv must contain pyvenv.cfg')
         self.maintenance = self.state / 'maintenance'
         self.manifest = self.state / 'manifest.json'
-        self.env = {**os.environ, 'DJANGO_SETTINGS_MODULE': 'config.settings',
-                    'DJANGO_DEBUG': 'false', 'GIT_TERMINAL_PROMPT': '0'}
+        env_file = Path(cfg.get('environment_file', CONFIG.parent / 'production.env.json'))
+        if not env_file.is_absolute() or not env_file.is_file():
+            raise ValueError('Private production environment JSON file required')
+        if any(root.resolve() in env_file.resolve().parents for root in (self.app, self.repo)):
+            raise ValueError('Production environment must remain outside app and repository')
+        if os.name == 'posix' and env_file.stat().st_mode & 0o077:
+            raise ValueError('Production environment file must have mode 0600')
+        environment = json.loads(env_file.read_text())
+        if not isinstance(environment, dict) or any(not isinstance(v, str) for v in environment.values()):
+            raise ValueError('Production environment values must be strings')
+        self.env = {**os.environ, **environment, 'GIT_TERMINAL_PROMPT': '0'}
+        if not self.env.get('DJANGO_SETTINGS_MODULE'):
+            raise ValueError('Explicit production DJANGO_SETTINGS_MODULE required')
+        self.env['DJANGO_DEBUG'] = 'false'
 
     def run(self, args, *, cwd=None, capture=False, timeout=600):
         # Never log secrets, environment or remote URL (which may contain credentials).
         print('Running:', Path(str(args[0])).name,
               'git-operation' if Path(str(args[0])).name == 'git' else ' '.join(args[1:]), flush=True)
-        result = subprocess.run(args, cwd=cwd or self.app, env=self.env,
-                                stdout=subprocess.PIPE if capture else sys.stdout,
-                                stderr=subprocess.PIPE if capture else sys.stderr,
-                                timeout=timeout, check=True)
+        try:
+            result = subprocess.run(args, cwd=cwd or self.app, env=self.env,
+                                    stdout=subprocess.PIPE if capture else sys.stdout,
+                                    stderr=subprocess.PIPE,
+                                    timeout=timeout, check=True)
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+            raise RuntimeError('Command failed or timed out; stderr suppressed to protect production credentials') from None
         return result.stdout if capture else None
+
+    def database(self, action, directory):
+        # Sensitive Django settings remain inside this child; output never contains them.
+        self.run([self.python, str(Path(__file__).with_name('database.py').resolve()),
+                  action, str(directory), str(self.config_path)])
 
     def git(self, *args):
         return self.run(['git', *args], cwd=self.repo, capture=True)
@@ -148,8 +169,8 @@ class Worker:
                 or run['repository']['full_name'] != self.cfg['repository']):
             raise ValueError('Run does not match approved workflow/commit')
         jobs = self.github(route + '/jobs?per_page=100')['jobs']
-        if not any(j['name'] == 'Django checks and tests' and j['conclusion'] == 'success'
-                   for j in jobs):
+        succeeded = {j['name'] for j in jobs if j['conclusion'] == 'success'}
+        if not {'Django checks and tests', 'MySQL backup and recovery'}.issubset(succeeded):
             raise ValueError('Required CI job has not succeeded')
 
     def files_at(self, sha):
@@ -226,21 +247,7 @@ class Worker:
             shutil.copy2(source, target)
         # Capture exact virtualenv contents before pip mutates it, including symlinks.
         shutil.copytree(self.venv, directory / 'venv', symlinks=True)
-        # Require the production database to be the expected SQLite file.
-        check = ('from django.conf import settings\nfrom pathlib import Path\n'
-                 'd=settings.DATABASES["default"]\n'
-                 'if d["ENGINE"]!="django.db.backends.sqlite3":\n'
-                 '    raise SystemExit("Expected SQLite backend")\n'
-                 f'if Path(d["NAME"]).resolve()!=Path({str(self.app / "db.sqlite3")!r}).resolve():\n'
-                 '    raise SystemExit("Unexpected production database path")')
-        self.run([self.python, '-c',
-                  'import django; django.setup(); ' + check])
-        db = self.app / 'db.sqlite3'
-        if not db.is_file() or db.is_symlink():
-            raise ValueError('Production SQLite file is missing or symlinked')
-        with contextlib.closing(sqlite3.connect(db.as_uri() + '?mode=ro', uri=True)) as source:
-            with contextlib.closing(sqlite3.connect(directory / 'db.sqlite3')) as target:
-                source.backup(target)
+        self.database('backup', directory)
         # Recovery copies only; never restore media or host settings automatically.
         with tarfile.open(directory / 'host-data.tar.gz', 'w:gz') as archive:
             for name in ('media', '.env', '.htaccess', 'passenger_wsgi.py', 'local_settings.py'):
@@ -285,6 +292,7 @@ class Worker:
         if old['sha'] == job['sha']:
             return 'success'
         self.verify_local(old, files)
+        self.database('inspect', self.state)
         self.http()
         self.maintenance.touch()
         self.restart()
@@ -313,14 +321,18 @@ class Worker:
                     raise
                 time.sleep(5)
 
-    def rollback(self, sha, restore_db=False):
+    def rollback(self, sha, restore_db=False, confirmation=None):
         if not re.fullmatch('[0-9a-f]{40}', sha):
             raise ValueError('Invalid backup ID')
+        if restore_db and confirmation != sha:
+            raise ValueError('Database restore requires --confirm-db-restore matching the backup SHA')
         backup = self.state / 'backups' / sha
         if not (backup / 'complete').is_file():
             raise ValueError('Backup incomplete; inspect logs and recover manually')
         if (backup / 'migration-started').exists() and not restore_db:
             raise ValueError('Migration started: inspect schema; explicit --restore-db required')
+        if restore_db:
+            self.database('validate-restore', backup)
         self.maintenance.touch()
         self.restart()
         self.http(maintenance=True)
@@ -337,14 +349,7 @@ class Worker:
                 entry.unlink()
         shutil.copytree(backup / 'venv', self.venv, dirs_exist_ok=True, symlinks=True)
         if restore_db:
-            db = self.app / 'db.sqlite3'
-            # API backup into the existing DB avoids replacing a live SQLite inode/WAL.
-            rescue = self.state / 'backups' / f'pre-rollback-{time.time_ns()}.sqlite3'
-            with contextlib.closing(sqlite3.connect(db)) as live:
-                with contextlib.closing(sqlite3.connect(rescue)) as copy:
-                    live.backup(copy)
-                with contextlib.closing(sqlite3.connect(backup / 'db.sqlite3')) as source:
-                    source.backup(live)
+            self.database('restore', backup)
         self.run([self.python, 'manage.py', 'check'])
         self.run([self.python, 'manage.py', 'collectstatic', '--noinput'])
         atomic_json(self.manifest, old)
@@ -361,13 +366,15 @@ class Worker:
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--config', type=Path, default=CONFIG)
-    parser.add_argument('command', choices=['run', 'adopt', 'rollback', 'resume', 'check'])
+    parser.add_argument('command', choices=['run', 'adopt', 'rollback', 'resume', 'check', 'check-db'])
     parser.add_argument('sha', nargs='?')
     parser.add_argument('--restore-db', action='store_true')
+    parser.add_argument('--confirm-db-restore')
     args = parser.parse_args()
     os.umask(0o077)
     cfg = json.loads(args.config.read_text())
     worker = Worker(cfg)
+    worker.config_path = args.config.resolve()
     if Path(sys.executable).absolute().is_relative_to(worker.venv.absolute()):
         raise ValueError('Run worker with base Python outside the application virtualenv')
     worker.state.mkdir(parents=True, exist_ok=True)
@@ -382,6 +389,9 @@ def main():
             if args.command == 'run':
                 return
             raise SystemExit('Another worker/operator command holds the deployment lock')
+        if args.command == 'check-db':
+            worker.database('inspect', worker.state)
+            return
         if args.command == 'check':
             worker.git('--version')
             worker.verify_python()
@@ -395,7 +405,7 @@ def main():
             with (worker.state / 'logs' / f'operator-{time.time_ns()}.log').open('a') as log:
                 with contextlib.redirect_stdout(log), contextlib.redirect_stderr(log):
                     if args.command == 'rollback':
-                        worker.rollback(args.sha or '', args.restore_db)
+                        worker.rollback(args.sha or '', args.restore_db, args.confirm_db_restore)
                     elif args.command == 'resume':
                         worker.verify_local(json.loads(worker.manifest.read_text()), {})
                         worker.run([worker.python, 'manage.py', 'check'])

@@ -30,6 +30,7 @@ def module(name):
 worker = module('worker')
 notify = module('notify')
 maintenance = module('maintenance_wsgi')
+database = module('database')
 
 
 class DeploymentTests(unittest.TestCase):
@@ -98,6 +99,10 @@ class DeploymentTests(unittest.TestCase):
             cfg = {'state_dir': str(root / 'state'), 'app_dir': str(app),
                    'repo_dir': str(root / 'repo'), 'venv_dir': str(root / 'venv'),
                    'python': str(root / 'venv/bin/python')}
+            environment = root / 'production.env.json'
+            environment.write_text(json.dumps({'DJANGO_SETTINGS_MODULE': 'config.settings'}))
+            environment.chmod(0o600)
+            cfg['environment_file'] = str(environment)
             instance = worker.Worker(cfg)
             instance.adopt()
             old = json.loads(instance.manifest.read_text())
@@ -107,7 +112,11 @@ class DeploymentTests(unittest.TestCase):
             sha = 'a' * 40
             backup = root / 'state/backups' / sha
             with patch.object(instance, 'run'), patch.object(instance, 'http'), \
-                    patch.object(instance, 'restart'), patch.object(worker.time, 'sleep'):
+                    patch.object(instance, 'restart'), patch.object(worker.time, 'sleep'), \
+                    patch.object(instance, 'database', side_effect=lambda action, directory:
+                                 database.operate(action, directory,
+                                    {'expected_database_engine': 'django.db.backends.sqlite3'},
+                                    {'ENGINE': 'django.db.backends.sqlite3', 'NAME': str(db)})):
                 instance.backup(backup, old)
                 with closing(sqlite3.connect(db)) as connection, connection:
                     connection.execute('insert into orders values (2)')
@@ -117,7 +126,9 @@ class DeploymentTests(unittest.TestCase):
                 (backup / 'migration-started').touch()
                 with self.assertRaises(ValueError):
                     instance.rollback(sha)
-                instance.rollback(sha, restore_db=True)
+                with self.assertRaises(ValueError):
+                    instance.rollback(sha, restore_db=True)
+                instance.rollback(sha, restore_db=True, confirmation=sha)
             self.assertEqual((app / 'manage.py').read_text(), 'old code')
             self.assertFalse((app / 'config/new.py').exists())
             self.assertEqual((app / '.env').read_text(), 'host settings')
@@ -139,7 +150,8 @@ class DeploymentTests(unittest.TestCase):
                'path': '.github/workflows/ci-cd.yml',
                'repository': {'full_name': job['repository']}}
         with patch.object(instance, 'github', side_effect=[run, {'jobs': [
-                {'name': 'Django checks and tests', 'conclusion': 'success'}]}]):
+                {'name': 'Django checks and tests', 'conclusion': 'success'},
+                {'name': 'MySQL backup and recovery', 'conclusion': 'success'}]}]):
             instance.verify_ci(job)
         for change in ({'head_sha': 'b' * 40}, {'event': 'pull_request'}, {'head_branch': 'dev'}):
             with patch.object(instance, 'github', return_value={**run, **change}):

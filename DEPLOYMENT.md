@@ -1,5 +1,124 @@
 # CI/CD بدون SSH ورودی؛ cPanel پارس وب سرور
 
+## ادامه از مرحله چهارم: MySQL و نبود فایل .env
+
+GitHub Actions، بررسی ابزارها، clone در `/home/daftard1/repositories/dana-shop`، fetch، پوشه‌های خصوصی و بکاپ اولیه ۴۲MB قبلاً انجام شده‌اند؛ **آن‌ها را تکرار نکنید**. بکاپ tar پروژه الزاماً شامل دیتابیس MySQL نیست. نبود `.env` دلیل خرابی نیست؛ تنظیمات ممکن است در Environment variables پنل، startup یا فایل settings اختصاصی باشند. به‌هیچ‌وجه برای آزمایش، MySQL را به SQLite تغییر ندهید.
+
+### ۴ـالف. ارسال اصلاحات و به‌روزکردن فقط ابزار خصوصی
+
+هر دو gate خاموش بمانند و اگر Cron انتشار نصب شده آن را موقتاً غیرفعال کنید. روی کامپیوتر:
+
+```bash
+git add .github/workflows/ci-cd.yml .gitignore deploy DEPLOYMENT.md
+git diff --cached --stat
+git commit -m "ci: support private production settings and MySQL backup recovery"
+git push origin main
+```
+
+در Actions علاوه بر تست قبلی، job **MySQL backup and recovery** باید سبز شود. این job فقط دیتابیس یک‌بارمصرف `deploy_test` داخل GitHub را می‌نویسد؛ به هاست وصل نیست. سپس در Terminal cPanel، با ابزارهای قبلاً تأییدشده:
+
+```bash
+git -C /home/daftard1/repositories/dana-shop fetch origin main
+git -C /home/daftard1/repositories/dana-shop merge --ff-only origin/main
+cp /home/daftard1/repositories/dana-shop/deploy/worker.py /home/daftard1/.local/lib/dana-shop-deploy/
+cp /home/daftard1/repositories/dana-shop/deploy/database.py /home/daftard1/.local/lib/dana-shop-deploy/
+chmod 600 /home/daftard1/.local/lib/dana-shop-deploy/{worker,database}.py
+```
+
+این دستورات کد سایت فعال و DB را تغییر نمی‌دهند. فایل config موجود را با نمونه جدید overwrite نکنید؛ فقط فیلدهای جدید زیر را به JSON موجود اضافه کنید و مقادیر قبلی را حفظ کنید:
+
+```json
+"environment_file": "/home/daftard1/.config/dana-shop/production.env.json",
+"expected_database_engine": "django.db.backends.mysql",
+"mysql_dump": "",
+"mysql_client": ""
+```
+
+`DEPLOY_ENABLED` همچنان false باشد. برای SQLite، backend مورد انتظار باید صریحاً `django.db.backends.sqlite3` باشد؛ تشخیص خودکار هرگز اجازه fallback از MySQL به SQLite نمی‌دهد.
+
+### ۴ـب. شناسایی و انتقال تنظیمات واقعی، بدون چاپ secret
+
+در **Setup Python App** نام متغیرهای Environment را ببینید. فایل startup و settings فعلی را فقط در ویرایشگر خصوصی پنل بررسی کنید. مشخص کنید `DJANGO_SETTINGS_MODULE` چیست و DATABASES، SECRET_KEY، Redis، پرداخت و پیامک از کجا تأمین می‌شوند. از `printenv`، `manage.py diffsettings` یا چاپ کامل DATABASES استفاده نکنید؛ ممکن است رمزها وارد خروجی/لاگ شوند.
+
+فایل محیط خصوصی ایجاد کنید:
+
+```bash
+umask 077
+cp /home/daftard1/repositories/dana-shop/deploy/production.env.example.json /home/daftard1/.config/dana-shop/production.env.json
+nano /home/daftard1/.config/dana-shop/production.env.json
+chmod 600 /home/daftard1/.config/dana-shop/production.env.json
+```
+
+تمام مقادیر این JSON باید string باشند. نمونه، DJANGO_SETTINGS_MODULE را `production_settings` و PYTHONPATH را شامل پوشه تنظیمات خصوصی و app قرار می‌دهد. متغیرهای واقعی پنل مانند DJANGO_SECRET_KEY، دامنه‌ها، Redis و پرداخت را با **همان مقادیر فعلی** داخل این فایل خصوصی وارد کنید؛ secret جدید نسازید و مقادیر را در فرمان shell یا چت قرار ندهید. اگر تنظیمات فعلی در کد hardcode شده‌اند، آن‌ها را با دقت به محیط/overlay خصوصی منتقل کنید. خطای syntax یا مقدار ناقص باعث توقف check می‌شود.
+
+تنظیمات production مستقل از کد منتشرشده لازم است، چون `config/settings.py` مخزن فعلی پیش‌فرض SQLite دارد و با انتشار ممکن است جای تنظیمات سفارشی هاست بنشیند. فایل overlay خصوصی را آماده کنید:
+
+```bash
+cp /home/daftard1/repositories/dana-shop/deploy/production_settings.example.py /home/daftard1/.config/dana-shop/production_settings.py
+nano /home/daftard1/.config/dana-shop/production_settings.py
+chmod 600 /home/daftard1/.config/dana-shop/production_settings.py
+```
+
+داخل آن، DATABASES واقعی فعلی، OPTIONS اتصال/TLS و همه overrideهای اختصاصی هاست را از تنظیمات موجود منتقل کنید؛ مقدارهای REPLACE نمونه قابل استفاده نیستند. فایل با `from config.settings import *` شروع می‌شود و overrideها بعد از آن قرار می‌گیرند. اگر PyMySQL استفاده می‌کنید، همان bootstrap فعلی `install_as_MySQLdb` باید قبل از دسترسی Django به backend اجرا شود؛ driver فعلی virtualenv را حفظ کنید. این فایل‌ها خارج از repository و document root می‌مانند. worker محیط JSON را صریحاً بار می‌کند و به ارث‌بردن تنظیمات Passenger از Cron اعتماد نمی‌کند.
+
+**فعلاً startup زنده، متغیرهای Passenger و settings فعال سایت را تغییر ندهید.** فایل‌های خصوصی را آماده کنید و check-db را جداگانه با آن‌ها بیازمایید. پیش از اولین انتشار آینده، Passenger و Cron باید دقیقاً از همین منبع استفاده کنند؛ در startup، قبل از هر import برنامه و guard_lazy، چنین بارگذاری‌ای لازم خواهد بود:
+
+```python
+import json
+import os
+with open('/home/daftard1/.config/dana-shop/production.env.json', encoding='utf-8') as stream:
+    os.environ.update(json.load(stream))
+```
+
+sys.path موجود در startup را حفظ کنید و پوشه `/home/daftard1/.config/dana-shop` را نیز به sys.path اضافه کنید؛ تغییر PYTHONPATH در زمان اجرای Python به‌تنهایی sys.path همان process را تغییر نمی‌دهد. این هماهنگی و restart Passenger مربوط به مرحله آینده است، نه آزمون خواندنی فعلی.
+
+### ۴ـج. شناسایی ابزارهای MySQL/MariaDB
+
+در Terminal، بدون password در فرمان:
+
+```bash
+command -v mariadb-dump mysqldump mariadb mysql
+```
+
+برای ابزارهای موجود، نسخه را با `--version` بررسی کنید. جفت هم‌خانواده انتخاب کنید: ترجیحاً `mariadb-dump` با `mariadb` برای MariaDB، یا `mysqldump` با `mysql`. مسیرهای مطلق خروجی را در mysql_dump و mysql_client تنظیم کنید؛ اگر خالی باشند، worker در PATH می‌گردد. ابزارها باید در PATH **Cron** هم قابل دسترسی باشند، بنابراین مسیر مطلق مطمئن‌تر است. اگر وجود ندارند، نصب/دسترسی آن‌ها را از پشتیبانی بخواهید؛ نیازی به بازکردن SSH ورودی نیست.
+
+بکاپ MySQL از `--single-transaction --quick --skip-lock-tables --skip-add-locks --hex-blob --triggers --no-tablespaces` استفاده می‌کند و برای MySQL، GTID را خاموش می‌کند. فقط InnoDB پشتیبانی می‌شود؛ وجود MyISAM یا routine/event قابل مشاهده باعث توقف است و نیاز به روش بکاپ جداگانه دارد. هنگام snapshot هیچ DDL هم‌زمانی نباید اجرا شود؛ نویسنده‌های خارج از وب نیز باید متوقف شوند. view و trigger نیازمند privilege مناسب هستند؛ کمبود مجوز یا ناسازگاری ابزار، بکاپ را ناموفق می‌کند و نصب کد شروع نمی‌شود.
+
+رمز از DATABASES همان settings خصوصی خوانده می‌شود و فقط در فایل موقت `.mysql-*.cnf` با mode 0600 قرار می‌گیرد. اولین گزینه client مسیر `--defaults-file` است؛ هیچ `-pPASSWORD` یا MYSQL_PWD استفاده نمی‌شود. فایل در پایان موفق/ناموفق معمول حذف می‌شود؛ اگر process با SIGKILL قطع شد، پس از اطمینان از نبود worker فعال فایل موقت باقی‌مانده را از پوشه خصوصی حذف کنید. خطای خام client/Django در لاگ انتشار چاپ نمی‌شود. dump و فایل محیط نیز محرمانه‌اند.
+
+### ۴ـد. آزمون فعلی فقط خواندنی
+
+با همان Python پایه‌ای که قبلاً تأیید کرده‌اید (اگر متفاوت است مسیر زیر را جایگزین کنید):
+
+```bash
+/opt/alt/python311/bin/python3.11 /home/daftard1/.local/lib/dana-shop-deploy/worker.py check-db
+```
+
+انتظار: JSON با engine برابر django.db.backends.mysql، نام settings_module، و read_only_check=true. این فرمان فقط settings را بارگذاری می‌کند، SELECT و بررسی metadata جدول‌ها انجام می‌دهد و وجود ابزارها را کنترل می‌کند. **نه dump می‌سازد، نه migration یا restore اجرا می‌کند و نه داده/schema اصلی را می‌نویسد.** فایل‌های lock/دایرکتوری‌های خصوصی محلی ممکن است ایجاد شوند. کد سفارشی settings باید صرفاً تنظیمات باشد و نباید خودش عملیات نوشتن DB انجام دهد.
+
+همین check-db را یک‌بار به‌صورت Cron موقت هم اجرا کنید تا ثابت شود shell تعاملی با محیط Cron متفاوت نیست:
+
+```cron
+* * * * * /opt/alt/python311/bin/python3.11 /home/daftard1/.local/lib/dana-shop-deploy/worker.py check-db >> /home/daftard1/.local/share/dana-shop/logs/db-check.log 2>&1
+```
+
+بعد از دیدن خروجی موفق آن Cron موقت را حذف کنید. در این مرحله `run` با gate فعال، `migrate`، `backup` دستی یا `rollback` اجرا نکنید. `check-db` موفق، آزمون بازیابی نیست؛ restore واقعی فقط در دیتابیس آزمایشی مستقل CI انجام می‌شود. بکاپ اولیه ۴۲MB را حفظ کنید؛ بکاپ کامل MySQL در اولین انتشار مجاز گرفته خواهد شد.
+
+### قرارداد بازیابی MySQL برای آینده، اکنون اجرا نکنید
+
+قبل از restore، هر دو gate و همه نویسنده‌های DB باید متوقف باشند. دستور فقط با دو گزینه زیر به restore دسترسی دارد؛ SHA باید دقیقاً شناسه بکاپ باشد:
+
+```bash
+# مثال مستندات؛ روی دیتابیس اصلی اکنون اجرا نکنید.
+worker.py rollback "$FAILED_SHA" --restore-db --confirm-db-restore "$FAILED_SHA"
+```
+
+هویت backend/نام/host/port با fingerprint و checksum بکاپ کنترل می‌شود؛ قبل از دستکاری DB نسخه نجات pre-restore-* گرفته می‌شود. MySQL restore تراکنشی نیست: جدول‌ها و viewهای مقصد (از جمله اشیای اضافه‌شده بعد از snapshot) حذف و dump وارد می‌شود. شکست وسط import نیازمند بازیابی اپراتور است و maintenance روشن می‌ماند. سفارش‌های بعد از snapshot در مقصد از بین می‌روند، ولی نسخه نجات برای بررسی حفظ می‌شود. media و تنظیمات اختصاصی خودکار restore نمی‌شوند. این عملیات فقط با پذیرش اپراتور و maintenance انجام می‌شود؛ اکنون هیچ‌کدام را اجرا نکنید.
+
+پس از موفقیت check-db در Terminal و Cron، از مرحله پنجم ادامه دهید، ولی تنظیم Passenger/maintenance را برای زمان مناسب جداگانه برنامه‌ریزی کنید. مراحل موفق قبلی نیازی به تکرار ندارند و gateها همچنان false می‌مانند.
+
+منابع بکاپ: [MySQL mysqldump](https://dev.mysql.com/doc/refman/8.4/en/mysqldump.html)، [MariaDB dump و سازگاری client](https://mariadb.com/docs/server/clients-and-utilities/backup-restore-and-import-clients/mariadb-dump).
+
 **انتشار واقعی فعال نشده است.** فعلاً `DEPLOY_ENABLED=false` را هم در GitHub و هم در تنظیمات هاست نگه دارید. تمام دستورات هاست در **cPanel → Terminal** اجرا می‌شوند؛ اتصال خارجی به `karen.pws-dns.net:22` لازم نیست.
 
 ## نتیجه بررسی آموزش پشتیبانی
@@ -15,7 +134,7 @@
 3. PHP امضای `X-Hub-Signature-256` را روی بدنه خام با `hash_equals` کنترل می‌کند. repository، branch، SHA و تازگی timestamp حداکثر ۵ دقیقه نیز کنترل می‌شوند. هر SHA فقط یک رکورد خصوصی دارد؛ ارسال تکراری همان وضعیت را برمی‌گرداند.
 4. PHP هیچ Shell یا Git اجرا نمی‌کند. Cron هر دقیقه worker خصوصی را اجرا می‌کند؛ محدودیت زمان پاسخ HTTP مانع انتشار طولانی نیست.
 5. worker با قفل سیستم‌عامل هم‌زمانی را می‌بندد و از API گیت‌هاب موفقیت تست‌های **همان SHA و attempt در workflow مشخص** را دوباره بررسی می‌کند. سپس clone خصوصی را fetch می‌کند؛ اگر main جلو رفته باشد، درخواست قبلی superseded می‌شود. هیچ SHA دیگری جای SHA تست‌شده منتشر نمی‌شود.
-6. قبل از تغییرات، guard سایت را maintenance می‌کند و پاسخ 503 با header اختصاصی را بررسی می‌کند. بعد از مهلت تخلیه درخواست‌های جاری، از کد، SQLite، virtualenv، media و تنظیمات هاست بکاپ می‌گیرد. سپس فقط فایل‌های runtime مدیریت‌شده همان SHA نصب می‌شوند؛ pip، check، migrate، collectstatic، restart Passenger و بررسی HTTP اجرا می‌شوند.
+6. قبل از تغییرات، guard سایت را maintenance می‌کند و پاسخ 503 با header اختصاصی را بررسی می‌کند. بعد از مهلت تخلیه درخواست‌های جاری، از کد، MySQL یا SQLite، virtualenv، media و تنظیمات هاست بکاپ می‌گیرد. سپس فقط فایل‌های runtime مدیریت‌شده همان SHA نصب می‌شوند؛ pip، check، migrate، collectstatic، restart Passenger و بررسی HTTP اجرا می‌شوند.
 7. Actions نتیجه صف را پیگیری می‌کند؛ HTTP 202 موفقیت انتشار محسوب نمی‌شود. هر ۱۵ ثانیه درخواست تازه و امضاشده می‌فرستد؛ حداکثر ۲۵ دقیقه منتظر نتیجه می‌ماند.
 
 این روش **بازه maintenance** دارد و بدون قطعی نیست. guard وب، Cronهای تجاری، workerهای دیگر یا درخواست‌های از قبل شروع‌شده را متوقف نمی‌کند. پیش از اولین انتشار و migration حساس، نویسنده‌های دیگر DB را متوقف کنید و از پایان درخواست‌های جاری مطمئن شوید. مهلت تخلیه پیش‌فرض ۳۰ ثانیه است؛ برای درخواست طولانی باید بیشتر شود.
@@ -74,7 +193,7 @@ curl -I https://daftardana.shop/
 df -h /home/daftard1
 ```
 
-quota حساب را هم در cPanel بررسی کنید؛ df فقط فضای کل filesystem را نشان می‌دهد. هر انتشار یک کپی کامل virtualenv، media، SQLite و کد مدیریت‌شده می‌سازد. فضای کافی برای چند نسخه و نسخه خارج از هاست لازم است؛ بکاپ‌ها خودکار پاک نمی‌شوند. tar بالا بکاپ اولیه است؛ snapshot تراکنشی دیتابیس فعال به SQLite online backup یا توقف نوشتن نیاز دارد.
+quota حساب را هم در cPanel بررسی کنید؛ df فقط فضای کل filesystem را نشان می‌دهد. هر انتشار یک کپی کامل virtualenv، media، دیتابیس و کد می‌سازد. فضای کافی برای چند نسخه و نسخه خارج از هاست لازم است؛ بکاپ‌ها خودکار پاک نمی‌شوند. tar اولیه فایل‌ها، داده MySQL روی سرور دیتابیس را شامل نمی‌شود.
 
 worker باید با **Python پایه خارج از virtualenv اپلیکیشن** اجرا شود، چون rollback همان virtualenv را بازسازی می‌کند. مسیر پایه را پیدا کنید:
 
@@ -113,6 +232,7 @@ git -C /home/daftard1/repositories/dana-shop fetch --no-tags origin main
 
 ```bash
 cp /home/daftard1/repositories/dana-shop/deploy/worker.py /home/daftard1/.local/lib/dana-shop-deploy/
+cp /home/daftard1/repositories/dana-shop/deploy/database.py /home/daftard1/.local/lib/dana-shop-deploy/
 cp /home/daftard1/repositories/dana-shop/deploy/maintenance_wsgi.py /home/daftard1/.local/lib/dana-shop-deploy/
 cp /home/daftard1/repositories/dana-shop/deploy/config.example.json /home/daftard1/.config/dana-shop/config.json
 chmod 600 /home/daftard1/.local/lib/dana-shop-deploy/*.py
@@ -121,7 +241,7 @@ chmod 600 /home/daftard1/.config/dana-shop/config.json
 chmod 600 /home/daftard1/.config/dana-shop/webhook.secret
 ```
 
-`config.json` مسیرهای واقعی شما را دارد؛ بررسی کنید `DEPLOY_ENABLED` همچنان `false` باشد. `drain_seconds` را برای طولانی‌ترین درخواست واقعی بیشتر از ۳۰ ثانیه بگذارید. اگر SQLite در مسیر دیگری است یا backend عوض شده، worker متوقف می‌شود؛ قبل از فعال‌سازی backup متناسب با آن باید پیاده شود.
+`config.json` مسیرهای واقعی شما را دارد؛ DEPLOY_ENABLED همچنان false بماند. backend باید با expected_database_engine تطبیق داشته باشد؛ بخش ادامه از مرحله چهارم ابتدای راهنما را برای MySQL و محیط خصوصی انجام دهید. فایل .env اجباری نیست.
 
 worker موفقیت CI را با REST API گیت‌هاب بررسی می‌کند. برای مخزن public ممکن است بدون توکن کار کند ولی rate limit کمتر است. برای private در GitHub → Settings → Developer settings → Fine-grained personal access tokens، توکنی فقط برای `a3ahmadi/dana-shop` با **Actions: Read-only** بسازید؛ Metadata خواندنی همراه آن است. تاریخ انقضا تعیین کنید و با ویرایشگر در فایل زیر بگذارید:
 
@@ -197,7 +317,7 @@ curl -i -X POST -H 'Content-Type: application/json' --data '{}' https://deploy.d
 
 ## ۷. ثبت وضعیت کد فعلی و نصب Cron، همچنان خاموش
 
-`.env` واقعی باید داخل app وجود داشته باشد و تنظیمات production، Redis و پرداخت درست باشند. متغیرهای اختصاصی پنل ممکن است به Cron نرسند؛ آن‌ها را با دقت در `.env` خصوصی app هماهنگ کنید. worker همیشه settings اصلی و DEBUG=false را استفاده می‌کند.
+وجود .env اجباری نیست. worker محیط را از production.env.json خصوصی و DJANGO_SETTINGS_MODULE صریح می‌گیرد؛ متغیرهای فقط داخل پنل خودکار به Cron منتقل نمی‌شوند. بخش ادامه از مرحله چهارم ابتدای راهنما را انجام دهید. تنظیمات production، Redis و پرداخت باید با Passenger یکسان باشند.
 
 ```bash
 /opt/alt/python311/bin/python3.11 /home/daftard1/.local/lib/dana-shop-deploy/worker.py check
@@ -255,7 +375,7 @@ Secret را از File Manager با اتصال امن پنل بخوانید، ف�
 - `logs/<SHA>.log`: خروجی فرمان‌ها و traceback؛ خصوصی و حاوی اطلاعات عملیاتی.
 - `queue/<SHA>.json`: وضعیت queued، running، success، failed، superseded یا rolled_back.
 - `manifest.json`: SHA نصب‌شده و هش کد. تغییر محلی فایل مدیریت‌شده انتشار بعدی را متوقف می‌کند.
-- `backups/<SHA>/code/` و manifest: کد قبل از انتشار؛ `venv/`: کپی کامل virtualenv با symlinkها؛ `db.sqlite3`: snapshot سازگار؛ `host-data.tar.gz`: media و تنظیمات موجود.
+- `backups/<SHA>/code/` و manifest: کد پیشین؛ venv/: کپی کامل virtualenv؛ database.sql یا db.sqlite3: snapshot دیتابیس؛ database.json: backend، fingerprint مقصد و checksum؛ host-data.tar.gz: media و تنظیمات داخل app. فایل‌های خصوصی production خارج از app خودکار جابه‌جا یا بازیابی نمی‌شوند؛ از آن‌ها بکاپ خصوصی مستقل بگیرید.
 - `complete` یعنی snapshotهای اولیه کامل شده‌اند؛ `migration-started` یعنی migration ممکن است بخشی یا همه تغییرات DB را انجام داده باشد.
 - پوشه‌های runtime صریحاً در worker فهرست شده‌اند. `.github`، `deploy`، مستندات و zipها وارد app نمی‌شوند. برای app جدید، فهرست runtime و ابزار خصوصی نصب‌شده را با review به‌روز کنید.
 - `.env`، `.htaccess`، `passenger_wsgi.py`، `local_settings.py`، media، SQLite، staticfiles، tmp، `.git` و virtualenv از Git کپی یا حذف نمی‌شوند. staticfiles فقط با collectstatic تغییر می‌کند؛ پاک‌سازی فایل‌های قدیمی آن انجام نمی‌شود. symlink و برخورد فایل/دایرکتوری در مسیر کد باعث توقف می‌شود.
@@ -284,10 +404,10 @@ cat /home/daftard1/.local/share/dana-shop/queue/"$FAILED_SHA".json
 اگر migration شروع شده، فرمان بالا عمداً متوقف می‌شود. ابتدا schema، لاگ و سفارش‌های احتمالی بعد از بکاپ را بررسی کنید. **فقط با پذیرش بازگشت داده به لحظه بکاپ و توقف همه نویسنده‌های DB**:
 
 ```bash
-/opt/alt/python311/bin/python3.11 /home/daftard1/.local/lib/dana-shop-deploy/worker.py rollback "$FAILED_SHA" --restore-db
+/opt/alt/python311/bin/python3.11 /home/daftard1/.local/lib/dana-shop-deploy/worker.py rollback "$FAILED_SHA" --restore-db --confirm-db-restore "$FAILED_SHA"
 ```
 
-فرمان ابتدا DB فعلی را با نام `pre-rollback-*.sqlite3` حفظ می‌کند، سپس snapshot SQLite را با API backup به DB موجود برمی‌گرداند؛ کد و virtualenv قبلی و collectstatic بازیابی می‌شوند. media و تنظیمات هاست خودکار برنمی‌گردند. لاگ اپراتور در `logs/operator-*.log` نوشته می‌شود. maintenance بعد از rollback روشن می‌ماند.
+فرمان ابتدا DB فعلی را در پوشه pre-restore-* حفظ می‌کند، سپس برای MySQL جدول‌ها و viewهای مقصد بازسازی و dump وارد می‌شود؛ برای SQLite از API backup استفاده می‌شود. کد و virtualenv قبلی و collectstatic بازیابی می‌شوند. media و تنظیمات هاست خودکار برنمی‌گردند. لاگ در logs/operator-*.log نوشته می‌شود و maintenance روشن می‌ماند.
 
 بعد از بررسی نتیجه، برای بازکردن سایت:
 

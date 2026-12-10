@@ -1,5 +1,9 @@
 {
   "DEPLOY_ENABLED": false,
+  "environment_file": "/home/daftard1/.config/dana-shop/production.env.json",
+  "expected_database_engine": "django.db.backends.mysql",
+  "mysql_dump": "",
+  "mysql_client": "",
   "secret_file": "/home/daftard1/.config/dana-shop/webhook.secret",
   "state_dir": "/home/daftard1/.local/share/dana-shop",
   "repository": "a3ahmadi/dana-shop",
