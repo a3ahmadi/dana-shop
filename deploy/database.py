@@ -260,6 +260,71 @@ SIGNATURE_SETTINGS = (
     'STATIC_URL', 'LOGIN_URL',
 )
 SIGNATURE_PREFIXES = ('EMAIL_', 'SECURE_', 'SESSION_', 'CSRF_', 'CORS_', 'OTP_')
+SETTING_NAME_PATTERN = r'[A-Z][A-Z0-9_]{0,127}'
+FILESYSTEM_STORAGE_BACKENDS = {
+    'django.core.files.storage.FileSystemStorage',
+    'django.contrib.staticfiles.storage.StaticFilesStorage',
+    'django.contrib.staticfiles.storage.ManifestStaticFilesStorage',
+}
+
+
+def normalize_filesystem_path(value, source_root, app_root):
+    """Lexical deployment-root relocation; never resolve data paths/symlinks.
+
+    Path removes redundant '.' and separators but deliberately retains '..':
+    collapsing '..' could change meaning when a parent component is a symlink.
+    Relative paths retain their relative meaning; URLs are never rewritten.
+    """
+    if value is None or value == '':
+        return value
+    if not isinstance(value, (str, os.PathLike)):
+        # Preserve non-path types; coercing False/1 into strings would hide a
+        # configuration change. Still surface a broken custom __str__ safely.
+        str(value)
+        return value
+    text = os.fspath(value)
+    if not isinstance(text, str):
+        return value
+    if '://' in text or text.startswith('file:') or text == ':memory:':
+        return value
+    path = Path(text)
+    if path.is_absolute():
+        try:
+            suffix = path.relative_to(source_root)
+        except ValueError:
+            pass
+        else:
+            path = Path(app_root) / suffix
+    return str(path)
+
+
+def normalize_runtime_paths(values, source_root, app_root):
+    """Only known filesystem fields. Never rewrite passwords, URLs or prefixes."""
+    for name in ('MEDIA_ROOT', 'STATIC_ROOT'):
+        if name in values:
+            values[name] = normalize_filesystem_path(values[name], source_root, app_root)
+    if 'DATABASES' in values:
+        values['DATABASES'] = {alias: dict(db) for alias, db in values['DATABASES'].items()}
+        for db in values['DATABASES'].values():
+            if db.get('ENGINE') == 'django.db.backends.sqlite3':
+                db['NAME'] = normalize_filesystem_path(db['NAME'], source_root, app_root)
+    if isinstance(values.get('STORAGES'), dict):
+        storages = dict(values['STORAGES'])
+        for alias, storage in storages.items():
+            if isinstance(storage, dict) and storage.get('BACKEND') in FILESYSTEM_STORAGE_BACKENDS:
+                options = storage.get('OPTIONS', {})
+                if isinstance(options, dict) and 'location' in options:
+                    storages[alias] = {**storage, 'OPTIONS': {**options, 'location':
+                        normalize_filesystem_path(options['location'], source_root, app_root)}}
+        values['STORAGES'] = storages
+    if isinstance(values.get('CACHES'), dict):
+        caches = dict(values['CACHES'])
+        for alias, cache in caches.items():
+            if (isinstance(cache, dict) and cache.get('BACKEND') == 'django.core.cache.backends.filebased.FileBasedCache'
+                    and 'LOCATION' in cache):
+                caches[alias] = {**cache, 'LOCATION':
+                    normalize_filesystem_path(cache['LOCATION'], source_root, app_root)}
+        values['CACHES'] = caches
 
 
 def runtime_signature(cfg, directory):
@@ -268,7 +333,7 @@ def runtime_signature(cfg, directory):
     The returned digest is private subprocess IPC, not user-facing diagnostic data.
     No storage/cache instances, Redis connections or model registry are initialized.
     """
-    report, state, values = DiagnosticReport(), {}, {}
+    report, state, values, serialized = DiagnosticReport(), {}, {}, {}
 
     def paths():
         root = Path(directory).resolve()
@@ -313,6 +378,7 @@ def runtime_signature(cfg, directory):
     def discover():
         state['dynamic_names'] = {name for name in dir(state['settings']) if name.startswith(SIGNATURE_PREFIXES)}
         names.update(state['dynamic_names'])
+        require(all(re.fullmatch(SETTING_NAME_PATTERN, name) for name in names), 'setting_name_not_reportable')
 
     discovered = report.step('signature_setting_names', discover, requires=loaded)
     if discovered:
@@ -322,8 +388,12 @@ def runtime_signature(cfg, directory):
             # Unknown custom names may themselves contain secrets: do not echo them.
             label = name if name in known_names else 'custom_setting'
             def read(name=name):
-                values[name] = (getattr(state['settings'], name) if name in state['dynamic_names']
-                                else getattr(state['settings'], name, None))
+                missing = object()
+                value = (getattr(state['settings'], name) if name in state['dynamic_names']
+                         else getattr(state['settings'], name, missing))
+                # Missing is distinct from an explicitly configured None.
+                if value is not missing:
+                    values[name] = value
             report.step('setting.' + label, read)
 
     def debug_policy():
@@ -332,33 +402,37 @@ def runtime_signature(cfg, directory):
     report.step('signature_production_debug', debug_policy, requires='DEBUG' in values)
 
     def normalize_path(name):
-        value = str(values[name])
-        root = state['root']
-        if root in Path(value).parents:
-            values[name] = str(Path(cfg['app_dir']) / Path(value).relative_to(root))
+        values[name] = normalize_filesystem_path(values[name], state['root'], cfg['app_dir'])
 
     for name in ('MEDIA_ROOT', 'STATIC_ROOT'):
         report.step('normalize.' + name, lambda name=name: normalize_path(name), requires=name in values)
 
     def normalize_sqlite():
-        values['DATABASES'] = {alias: dict(db) for alias, db in values['DATABASES'].items()}
-        for db in values['DATABASES'].values():
-            if db.get('ENGINE') == 'django.db.backends.sqlite3':
-                path = Path(db['NAME'])
-                if state['root'] in path.parents:
-                    db['NAME'] = str(Path(cfg['app_dir']) / path.relative_to(state['root']))
+        subset = {'DATABASES': values['DATABASES']}
+        normalize_runtime_paths(subset, state['root'], cfg['app_dir'])
+        values.update(subset)
 
     report.step('normalize.DATABASES', normalize_sqlite, requires='DATABASES' in values)
+    for name in ('STORAGES', 'CACHES'):
+        def normalize_nested(name=name):
+            subset = {name: values[name]}
+            normalize_runtime_paths(subset, state['root'], cfg['app_dir'])
+            values.update(subset)
+        report.step('normalize.' + name, normalize_nested, requires=name in values)
     # Identify serialization failures by known setting name, never the value/repr.
     if discovered:
         for name in sorted(values):
             label = name if name in known_names else 'custom_setting'
-            report.step('serialize.' + label, lambda name=name: (
-                json.dumps(values[name], sort_keys=True, default=str) and None))
+            def serialize(name=name):
+                serialized[name] = json.dumps(values[name], sort_keys=True, default=str)
+            report.step('serialize.' + label, serialize)
     digest_value = None
     def fingerprint():
         nonlocal digest_value
-        raw = json.dumps(values, sort_keys=True, default=str).encode()
+        # Serialize each value once; the guard and per-setting metadata must be
+        # based on exactly the same representation, including custom __str__.
+        raw = ('{' + ', '.join(json.dumps(name) + ': ' + serialized[name]
+                              for name in sorted(serialized)) + '}').encode()
         digest_value = hashlib.sha256(raw).hexdigest()
 
     report.step('signature_fingerprint', fingerprint,
@@ -366,6 +440,9 @@ def runtime_signature(cfg, directory):
     result = report.output()
     result['diagnostic'] = 'diagnose-preflight-v1'
     result['_signature'] = digest_value
+    # Private child IPC only. Worker never includes this map in a public report.
+    result['_setting_signatures'] = ({name: hashlib.sha256(value.encode()).hexdigest()
+                                     for name, value in serialized.items()} if result['success'] else {})
     return result
 
 

@@ -105,6 +105,13 @@ def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def setting_differences(current, candidate):
+    """Inputs are validated private digest maps; output is setting names only."""
+    before, after = set(current), set(candidate)
+    return {'added': sorted(after - before), 'removed': sorted(before - after),
+            'changed': sorted(name for name in before & after if current[name] != candidate[name])}
+
+
 def runtime_path(name):
     parts = PurePosixPath(name).parts
     if not parts or name.startswith('/') or '..' in parts or '\\' in name:
@@ -250,12 +257,19 @@ class Worker:
             digest = result.get('_signature')
             if success and (not isinstance(digest, str) or not re.fullmatch('[0-9a-f]{64}', digest)):
                 raise ValueError('Missing fingerprint')
-            return {'success': success, 'steps': clean, '_signature': digest if success else None}
+            fields = result.get('_setting_signatures')
+            if success and (not isinstance(fields, dict) or not fields or any(
+                    not isinstance(name, str) or not re.fullmatch(r'[A-Z][A-Z0-9_]{0,127}', name) or
+                    not isinstance(value, str) or not re.fullmatch('[0-9a-f]{64}', value)
+                    for name, value in fields.items())):
+                raise ValueError('Missing or invalid per-setting comparison metadata')
+            return {'success': success, 'steps': clean, '_signature': digest if success else None,
+                    '_setting_signatures': fields if success else {}}
         except Exception as error:
             spec = importlib.util.spec_from_file_location('dana_signature_error', Path(__file__).with_name('database.py'))
             helper = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(helper)
-            return {'success': False, '_signature': None, 'steps': [
+            return {'success': False, '_signature': None, '_setting_signatures': {}, 'steps': [
                 {'stage': 'signature_subprocess', 'status': 'failed', **helper.safe_exception(error)}]}
 
     def diagnose_preflight(self, sha=None):
@@ -288,9 +302,21 @@ class Worker:
                         target.write_bytes(data)
                     candidate = self.signature_result(root)
                     report.steps.extend({**step, 'scope': 'candidate'} for step in candidate['steps'])
-                    report.step('settings_comparison', lambda: helper.require(
-                        original['_signature'] == candidate['_signature'], 'effective_production_settings_differ'),
-                        requires=original['success'] and candidate['success'])
+                    comparable = original['success'] and candidate['success']
+                    if comparable:
+                        differences = setting_differences(original['_setting_signatures'], candidate['_setting_signatures'])
+                        def compare():
+                            # Aggregate fingerprint remains authoritative. Never
+                            # accept an equal/empty metadata map over a mismatch.
+                            equal = original['_signature'] == candidate['_signature']
+                            helper.require(equal == (not any(differences.values())),
+                                           'comparison_metadata_inconsistent')
+                            helper.require(equal and
+                                           not any(differences.values()), 'effective_production_settings_differ')
+                        report.step('settings_comparison', compare)
+                        report.steps[-1].update(differences)
+                    else:
+                        report.step('settings_comparison', lambda: None, requires=False)
             except Exception as error:
                 report.steps.append({'stage': 'candidate_staging', 'status': 'failed', **helper.safe_exception(error)})
         result = report.output()

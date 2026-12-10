@@ -1,5 +1,86 @@
 # CI/CD بدون SSH ورودی؛ cPanel پارس وب سرور
 
+## هر دو signature موفق‌اند اما settings_comparison متفاوت است: گزارش فقط نام‌ها
+
+این بخش مخصوص وضعیت فعلی است: کلیدها تعویض شده‌اند، current و candidate هر دو signature_fingerprint موفق دارند، سایت در Maintenance و هر دو gate خاموش‌اند. **کلید، production.env.json، production_settings.py، Manifest، DB و فایل‌های فعال را برای این بررسی تغییر ندهید.** هیچ restart، resume، migrate یا adopt لازم نیست.
+
+diagnose-preflight اکنون در مرحله settings_comparison فقط نام تنظیمات تحت پوشش محافظ را دسته‌بندی می‌کند. نمونه خروجی (نام‌ها صرفاً نمونه‌اند و علت واقعی هاست را نشان نمی‌دهند):
+
+```json
+{
+  "stage": "settings_comparison",
+  "status": "failed",
+  "reason": "effective_production_settings_differ",
+  "added": ["OTP_CUSTOM_POLICY"],
+  "removed": ["EMAIL_OLD_POLICY"],
+  "changed": ["CACHES", "SIMPLE_JWT"]
+}
+```
+
+- added: تنظیم مؤثر فقط در candidate موجود است.
+- removed: تنظیم مؤثر فقط در current موجود است.
+- changed: تنظیم در هر دو موجود است، اما مقدار نرمال‌شده آن متفاوت است.
+
+این مقایسه تنظیمات مؤثر Django است، نه diff خطوط سورس. اگر یک setting در فایل candidate حذف شده اما Django برای آن default دارد، همچنان موجود محسوب می‌شود؛ در صورت تفاوت مقدار در changed قرار می‌گیرد. نبود یک تنظیم اختیاری و مقدار صریح None متمایزند. گزارش فقط نام سطح بالای setting را می‌دهد؛ مثلاً تغییر هر گزینهٔ JWT با نام SIMPLE_JWT گزارش می‌شود. کلیدهای داخلی DB، aliasها، مسیرها، مقادیر، رمز، کلید امنیتی، hash و fingerprint در این گزارش چاپ نمی‌شوند. هیچ مقدار محرمانه‌ای را برای رفع اختلاف ارسال نکنید.
+
+محافظ همان مقایسه کامل را نگه می‌دارد. نام‌ها از metadata خصوصی هر تنظیم استخراج می‌شوند؛ metadata و digestها فقط در ارتباط داخلی processها مصرف می‌شوند و وارد خروجی عمومی/فایل تشخیص نمی‌شوند. برابری metadata نمی‌تواند اختلاف fingerprint کامل را نادیده بگیرد. اگر metadata با fingerprint سازگار نباشد، comparison_metadata_inconsistent گزارش و preflight متوقف می‌شود. نسخه قدیمی helper فاقد metadata پذیرفته نمی‌شود؛ هر دو فایل worker.py و database.py باید هم‌زمان به‌روز شوند.
+
+### فقط به‌روزرسانی ابزارها؛ بدون تکرار مراحل موفق
+
+روی کامپیوتر، در پروژه:
+
+```bash
+git add deploy/database.py deploy/worker.py deploy/tests/test_preflight_diagnose.py DEPLOYMENT.md
+git commit -m "fix: report named preflight setting differences safely"
+git push origin main
+```
+
+هر دو gate خاموش بمانند. پس از سبزشدن CI، در Terminal cPanel فقط clone موجود و دو helper خصوصی را به‌روز کنید:
+
+```bash
+git -C /home/daftard1/repositories/dana-shop fetch origin main
+git -C /home/daftard1/repositories/dana-shop merge --ff-only origin/main
+cp /home/daftard1/repositories/dana-shop/deploy/database.py /home/daftard1/.local/lib/dana-shop-deploy/database.py
+cp /home/daftard1/repositories/dana-shop/deploy/worker.py /home/daftard1/.local/lib/dana-shop-deploy/worker.py
+chmod 600 /home/daftard1/.local/lib/dana-shop-deploy/{database,worker}.py
+/opt/alt/python311/bin/python3.11 /home/daftard1/.local/lib/dana-shop-deploy/worker.py diagnose-preflight
+```
+
+از همان Python پایه تأییدشده استفاده کنید. در خروجی فقط رکورد settings_comparison و سه فهرست added/removed/changed را بررسی/ارسال کنید. exit code یک با reason تفاوت تنظیمات انتظار می‌رود؛ به معنی شکستن ابزار نیست. اگر مراحل پیش‌نیاز failed باشند، comparison skipped می‌شود و فهرست اختلاف قطعی ارائه نمی‌شود. ابزار فایل فعال سایت یا کلیدها را تغییر نمی‌دهد؛ تنها candidate موقت را در state خصوصی می‌سازد و حذف می‌کند. Maintenance و هر دو gate همان‌طور باقی می‌مانند.
+
+اگر خروجی طولانی است، آن را در مسیر خصوصی ذخیره و فقط رکورد مقایسه را بخوانید؛ به‌خاطر exit code یک، دستور دوم را با شرط موفقیت به اولی زنجیر نکنید:
+
+```bash
+/opt/alt/python311/bin/python3.11 /home/daftard1/.local/lib/dana-shop-deploy/worker.py diagnose-preflight > /home/daftard1/.local/share/dana-shop/logs/preflight-diff.json
+```
+
+سپس جداگانه:
+
+```bash
+/opt/alt/python311/bin/python3.11 - <<'PY'
+import json
+from pathlib import Path
+report = json.loads(Path('/home/daftard1/.local/share/dana-shop/logs/preflight-diff.json').read_text())
+comparison = next((step for step in report.get('steps', []) if step.get('stage') == 'settings_comparison'), None)
+if comparison is None:
+    print({'status': 'unavailable', 'reason': 'inspect_failed_stages'})
+else:
+    fields = ('stage', 'status', 'reason', 'added', 'removed', 'changed')
+    print(json.dumps({key: comparison[key] for key in fields if key in comparison}, indent=2))
+PY
+```
+
+### نرمال‌سازی مسیرها و مرز آن
+
+- مسیر موقت source برای MEDIA_ROOT، STATIC_ROOT و NAME دیتابیس SQLite به مسیر نهایی app نگاشت می‌شود؛ شامل حالتی که مقدار دقیقاً خود BASE_DIR است.
+- نقطهٔ اضافی، separator تکراری و slash انتهایی در فیلدهای شناخته‌شده مسیر، اختلاف کاذب نمی‌سازند. Path و رشتهٔ همان مسیر نیز یکسان مقایسه می‌شوند. None/رشته خالی و نوع‌های غیرمسیر به هم تبدیل نمی‌شوند.
+- location در OPTIONS فقط برای backendهای شناخته‌شده filesystem در STORAGES (FileSystemStorage، StaticFilesStorage و ManifestStaticFilesStorage) نگاشت می‌شود.
+- LOCATION در CACHES فقط برای FileBasedCache نرمال می‌شود. URL Redis/Memcached، نام DB در MySQL، credentialها و location مربوط به S3/cloud که ممکن است prefix شیء باشد دست‌نخورده می‌مانند.
+- از replace کلی مسیر candidate در همه رشته‌ها استفاده نمی‌شود؛ مسیر هم‌نام مثل candidate-other/media با candidate/media اشتباه گرفته نمی‌شود. مسیرهای داده resolve نمی‌شوند و symlinkها دنبال نمی‌شوند. قطعه .. حذف نمی‌شود چون در حضور symlink معنای مسیر را عوض می‌کند. مسیر نسبی نیز خودکار مطلق یا به BASE_DIR نسبت داده نمی‌شود.
+- backend سفارشی ناشناخته یا مسیری که با این قواعد پوشش داده نشده است، برای عبور از guard حدس زده نمی‌شود. اگر نام آن در changed آمد، تعریف مؤثرش را در ویرایشگر خصوصی بررسی کنید؛ اختلاف را با حذف setting از محافظ یا نرمال‌سازی عمومی پنهان نکنید.
+
+تست‌ها نام دقیق added/removed/changed و تفاوت None/عدم وجود، عدم افشای canary/مقدار/hash، نگاشت مسیر موقت filesystem، حفظ اختلاف مسیر خارجی، دست‌نخوردن Redis/cloud/credentialها، حفظ محافظ fingerprint، و ثابت‌ماندن Maintenance، gate، Manifest و فایل فعال را پوشش می‌دهند. این ابزار تنها نام علت اختلاف را روشن می‌کند؛ هیچ تنظیمی را خودکار همسان نمی‌کند.
+
 ## SECRET_KEY نسخه candidate نامعتبر است؛ انتقال امن بدون تضعیف preflight
 
 این بخش مخصوص وضعیت فعلی است: diagnose-preflight برای current موفق است و candidate در signature_settings_load با django_secret_key_invalid متوقف می‌شود. هیچ کلیدی خودکار عوض نشده و انتشار همچنان خاموش است. فایل production.env.json از نظر JSON معتبر بودن، به معنای معتبر بودن کلید داخل آن نیست.
