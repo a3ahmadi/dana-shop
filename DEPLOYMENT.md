@@ -1,5 +1,9 @@
 # CI/CD بدون SSH ورودی؛ cPanel پارس وب سرور
 
+## ادامه از اختلاف‌های مشخص‌شده و سلامت مستقل نسخه فعلی
+
+برای وضعیت «کلیدهای تازه فعال، check-db و هر دو signature موفق، یک added و نه changed»، از [راهنمای رفع اختلاف و بازگشایی مستقل current](PREFLIGHT_RECOVERY.md) استفاده کنید. این راهنما علت‌های کد، تشخیص امن زیرگزینه‌های DRF/JWT و سلامت factory واقعی Passenger را پوشش می‌دهد. بازگشایی current به موفقیت preflight candidate وابسته نیست؛ مراحل تعویض کلید، adopt و راه‌اندازی Cron در بخش‌های قدیمی‌تر را تکرار نکنید. هیچ gate انتشار در این مسیر فعال نمی‌شود.
+
 ## هر دو signature موفق‌اند اما settings_comparison متفاوت است: گزارش فقط نام‌ها
 
 این بخش مخصوص وضعیت فعلی است: کلیدها تعویض شده‌اند، current و candidate هر دو signature_fingerprint موفق دارند، سایت در Maintenance و هر دو gate خاموش‌اند. **کلید، production.env.json، production_settings.py، Manifest، DB و فایل‌های فعال را برای این بررسی تغییر ندهید.** هیچ restart، resume، migrate یا adopt لازم نیست.
